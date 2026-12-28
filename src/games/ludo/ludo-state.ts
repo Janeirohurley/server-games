@@ -1,5 +1,6 @@
 import { schema, t, type SchemaType } from "@colyseus/schema";
 
+import { StakeSchema } from "../../stakes/stake.js";
 import {
   JoinRequestResultSchema,
   PendingRequestSchema,
@@ -269,6 +270,8 @@ const LudoPlayerSchemaFields = {
   botDifficulty: t.string().default(""),
   /** Finished piece count, maintained by the room for cheap victory checks. */
   finished: t.uint8().default(0),
+  /** Order of arrival, 0 while still playing. */
+  place: t.uint8().default(0),
   pieces: t.array(LudoPieceSchema),
 };
 
@@ -290,6 +293,7 @@ export const LudoStateSchema = schema({
   pendingPlayerRequests: t.map(PendingRequestSchema),
   joinRequestResults: t.map(JoinRequestResultSchema),
   spectators: t.map(SpectatorSchema),
+  stake: t.ref(StakeSchema),
 
   // --- ludo-specific fields ---
   /** userId of whoever may roll/move right now; empty between matches. */

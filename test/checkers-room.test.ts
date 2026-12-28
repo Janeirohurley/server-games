@@ -23,7 +23,7 @@ async function mintToken(userId: string, name: string): Promise<string> {
   return JWT.sign({ sub: userId, name, iss: ISSUER }, { expiresIn: "1h" });
 }
 
-const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
+const tick = () => new Promise((resolve) => setTimeout(resolve, 120));
 
 /** The engine view of whatever the room currently holds. */
 function engineState(room: CheckersRoom): GameState {
@@ -47,6 +47,8 @@ describe("CheckersRoom", () => {
     const room = (await colyseus.createRoom("checkers", {
       targetPlayers: 2,
     })) as CheckersRoom;
+    // The countdown has its own test, no need to sit through it here.
+    room.startCountdownMs = 0;
     const clientA = await colyseus.connectTo(room, {
       token: await mintToken("user-a", "Alice"),
     });

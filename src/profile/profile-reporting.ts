@@ -19,6 +19,8 @@ export interface ParticipantReport {
     userId: string;
     /** "win" | "loss" | "draw" — decided by the room, never by the player. */
     outcome: "win" | "loss" | "draw";
+    /** Rank at the end, ties allowed; absent for someone who left. */
+    place?: number;
     /** Seat index at match end. */
     seat: number;
     /** Server-measured match duration, in seconds. */
@@ -32,7 +34,7 @@ export interface MatchReport {
 }
 
 /** Stable HMAC over the exact bytes that are sent. */
-async function sign(body: string): Promise<string> {
+export async function sign(body: string): Promise<string> {
     const { createHmac } = await import("node:crypto");
     return createHmac("sha256", getSecret()).update(body, "utf8").digest("hex");
 }
@@ -47,18 +49,27 @@ function getSecret(): string {
     return secret;
 }
 
-function platformBaseUrl(): string {
+export function platformBaseUrl(): string {
     return (process.env.PLATFORM_URL ?? DEFAULT_PLATFORM_URL).replace(
         /\/$/,
         "",
     );
 }
 
+/** What a player received from the pot of a staked match. */
+export interface StakePayout {
+    userId: string;
+    amountMinor: number;
+}
+
 /**
  * Report a finished match. Resolves when the platform acknowledged (or
- * after the last attempt failed); never rejects, never throws.
+ * after the last attempt failed); never rejects, never throws. Gives what
+ * the platform paid, nothing without a stake.
  */
-export async function reportMatchFinished(report: MatchReport): Promise<void> {
+export async function reportMatchFinished(
+    report: MatchReport,
+): Promise<StakePayout[]> {
     const body = JSON.stringify({
         gameId: report.gameId,
         roomId: report.roomId,
@@ -70,7 +81,7 @@ export async function reportMatchFinished(report: MatchReport): Promise<void> {
         signature = await sign(body);
     } catch (error) {
         console.error("[profile] not reporting match:", error);
-        return;
+        return [];
     }
 
     const url = `${platformBaseUrl()}/api/profile/match-results`;
@@ -87,14 +98,20 @@ export async function reportMatchFinished(report: MatchReport): Promise<void> {
                 signal: AbortSignal.timeout(INGESTION_TIMEOUT_MS),
             });
 
-            if (response.ok) return; // recorded (or a benign duplicate)
+            // Recorded (or a benign duplicate).
+            if (response.ok) {
+                const { payouts } = (await response.json().catch(() => ({}))) as {
+                    payouts?: StakePayout[];
+                };
+                return payouts ?? [];
+            }
 
             // 4xx (other than 429) will never get better by retrying.
             if (response.status >= 400 && response.status < 500 && response.status !== 429) {
                 console.error(
                     `[profile] ingestion rejected the report (HTTP ${response.status})`,
                 );
-                return;
+                return [];
             }
 
             console.warn(
@@ -111,4 +128,5 @@ export async function reportMatchFinished(report: MatchReport): Promise<void> {
             await new Promise((resolve) => setTimeout(resolve, attempt * 1_000));
         }
     }
+    return [];
 }

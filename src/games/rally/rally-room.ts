@@ -1,7 +1,10 @@
 import { Client, type Delayed } from "colyseus";
 
 import { BaseGameRoom } from "../../rooms/base-game-room.js";
-import type { LobbyPlayerLike } from "../../rooms/schema/lobby-state.js";
+import {
+  carryLobbyPlayer,
+  type LobbyPlayerLike,
+} from "../../rooms/schema/lobby-state.js";
 import { getGameDefinition } from "../registry.js";
 import {
   RallyPlayerSchema,
@@ -75,13 +78,7 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
     this.sides.clear();
     players.forEach((lobbyPlayer, index) => {
       const player = new RallyPlayerSchema();
-      player.userId = lobbyPlayer.userId;
-      player.name = lobbyPlayer.name;
-      player.sessionId = lobbyPlayer.sessionId;
-      player.seat = lobbyPlayer.seat;
-      player.connected = lobbyPlayer.connected;
-      player.isBot = lobbyPlayer.isBot;
-      player.botDifficulty = lobbyPlayer.botDifficulty;
+      carryLobbyPlayer(lobbyPlayer, player);
       player.side = index === 0 ? 0 : 1;
       this.state.players.set(lobbyPlayer.userId, player);
       this.sides.set(player.side as Side, player.userId);
@@ -110,14 +107,7 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
         reason: event.reason,
         matchOver: event.matchOver,
       });
-      if (event.matchOver) {
-        this.state.winnerUserId = this.sides.get(event.side) ?? "";
-        this.finishMatch();
-        this.loop?.clear();
-        this.broadcast("gameFinished", {
-          winnerUserId: this.state.winnerUserId,
-        });
-      }
+      if (event.matchOver) this.endMatch(event.side);
       return;
     }
 
@@ -176,6 +166,30 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
     if (side === null || !this.match) return;
     // The engine refuses a serve from the side that does not have it.
     this.match.serveFor(side);
+  }
+
+  /**
+   * A rally needs two paddles and has no turn clock: whoever stays wins.
+   * Decided BEFORE the base room frees the seat, so the match report still
+   * counts the leaver as the loser.
+   */
+  public override onLeave(client: Client, code?: number) {
+    const leaver = this.departingPlayer(client, code) as
+      | RallyPlayer
+      | undefined;
+    if (leaver) {
+      this.match = undefined;
+      this.state.matchState = "over";
+      this.endMatch(leaver.side === 0 ? 1 : 0);
+    }
+    super.onLeave(client, code);
+  }
+
+  private endMatch(winner: Side) {
+    this.state.winnerUserId = this.sides.get(winner) ?? "";
+    this.finishMatch();
+    this.loop?.clear();
+    this.broadcast("gameFinished", { winnerUserId: this.state.winnerUserId });
   }
 
   /** Which side this connection owns, or null if it owns none. */

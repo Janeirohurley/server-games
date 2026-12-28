@@ -1,4 +1,4 @@
-import { Client, type Delayed } from "colyseus";
+import { Client, CloseCode, type Delayed } from "colyseus";
 
 import {
   BaseGameRoom,
@@ -17,8 +17,11 @@ import {
   type LudoState,
   type LudoTrack,
 } from "./ludo-state.js";
-import type { LobbyPlayerLike } from "../../rooms/schema/lobby-state.js";
-import { LIFECYCLE } from "../../rooms/schema/lobby-state.js";
+import {
+  carryLobbyPlayer,
+  LIFECYCLE,
+  type LobbyPlayerLike,
+} from "../../rooms/schema/lobby-state.js";
 import { LudoBotDriver } from "../../bots/brain/ludo-bot-driver.js";
 import type { BrainConfig } from "../../bots/brain/types.js";
 import {
@@ -31,8 +34,6 @@ import {
   type SeatedPlayer,
 } from "./ludo-rules.js";
 
-/** Full-screen "attention à jouer" pause before the match actually starts. */
-const START_COUNTDOWN_SECONDS = 3;
 /** Pause before a forced move plays itself, so the dice can land first. */
 const AUTO_MOVE_DELAY_MS = 900;
 /** Rolls allowed within one extended turn before it is force-passed. */
@@ -57,11 +58,12 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
 
   state = new LudoStateSchema();
 
+  /** The pawns wait off the board for whoever takes over the seat. */
+  protected override readonly takesReplacements = true;
+  private readonly vacant = new Map<number, LudoPlayer>();
+
   private turnTimeout?: Delayed;
   private extraRolls = 0;
-  /** True between the host's start request and the actual flip to PLAYING. */
-  private countdownActive = false;
-  private countdownTimer?: Delayed;
 
   /**
    * Board geometry for THIS table, built once from the size the creator
@@ -153,16 +155,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
 
     players.forEach((lobbyPlayer, seatIndex) => {
       const ludoPlayer = new LudoPlayerSchema();
-      ludoPlayer.userId = lobbyPlayer.userId;
-      ludoPlayer.name = lobbyPlayer.name;
-      ludoPlayer.sessionId = lobbyPlayer.sessionId;
-      ludoPlayer.seat = lobbyPlayer.seat;
-      ludoPlayer.connected = lobbyPlayer.connected;
-      ludoPlayer.avatarUrl = lobbyPlayer.avatarUrl;
-      ludoPlayer.voiceMuted = lobbyPlayer.voiceMuted;
-      ludoPlayer.adminMuted = lobbyPlayer.adminMuted;
-      ludoPlayer.isBot = lobbyPlayer.isBot;
-      ludoPlayer.botDifficulty = lobbyPlayer.botDifficulty;
+      carryLobbyPlayer(lobbyPlayer, ludoPlayer);
       ludoPlayer.color = track.colorAt(seatIndex);
       for (let pieceIndex = 0; pieceIndex < PIECES_PER_PLAYER; pieceIndex++) {
         const piece = new LudoPieceSchema();
@@ -184,36 +177,13 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
   }
 
   /**
-   * Admin starts the match — but never off the cuff: Ludo broadcasts a
-   * full-screen countdown first, and only once it elapses does the match
-   * actually flip to PLAYING (arming the first turn — for the host-set
-   * budget — right when it really starts, so nobody loses a second of it).
+   * Only once the phase is PLAYING can a bot on the first seat take its turn
+   * (the driver ignores turns outside a live match).
    */
-  protected override handleStartGame(client: Client) {
-    if (!this.isAdmin(client.sessionId)) return;
-    if (!this.canStart()) return;
-    if (this.countdownActive) return; // a start is already scheduled
-
-    this.broadcast("countdown", { seconds: START_COUNTDOWN_SECONDS });
-    this.countdownActive = true;
-    this.countdownTimer = this.clock.setTimeout(
-      () => {
-        this.countdownActive = false;
-        if (
-          this.state.phase !== LIFECYCLE.WAITING &&
-          this.state.phase !== LIFECYCLE.READY
-        ) {
-          return;
-        }
-        this.onBeforeStart();
-        if (!this.startMatch()) return;
-        this.broadcast("gameStarted", {});
-        // Only now is the phase PLAYING, so a bot on the first seat can
-        // take its turn (the driver ignores turns outside a live match).
-        this.syncBots();
-      },
-      START_COUNTDOWN_SECONDS * 1000,
-    );
+  protected override startMatch(): boolean {
+    const started = super.startMatch();
+    if (started) this.syncBots();
+    return started;
   }
 
   /** Player asks to roll the dice — the server decides the value. */
@@ -385,10 +355,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
 
     // Victory check.
     if (hasWon(snapshotPieces(player), this.track.finishedPosition)) {
-      this.state.winnerUserId = player.userId;
-      this.finishMatch();
-      this.turnTimeout?.clear();
-      this.broadcast("gameFinished", { winnerUserId: player.userId });
+      this.arrive(player);
       return;
     }
 
@@ -412,10 +379,115 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     this.endTurn(player);
   }
 
+  /**
+   * A player leaves for good: the last one at the table wins, otherwise the
+   * match goes on and their turn passes. Settled BEFORE the base room frees
+   * the seat: the turn order and the match report still need the leaver.
+   *
+   * A player who only lost the connection keeps their seat, as announced;
+   * the turn clock (or `endTurn`, without a clock) plays around them.
+   */
+  public override onLeave(client: Client, code?: number) {
+    const leaver = this.departingPlayer(client, code) as
+      | LudoPlayer
+      | undefined;
+    if (leaver && !leaver.place) {
+      leaver.connected = false;
+      const others = this.stillPlaying().filter((player) => player !== leaver);
+      if (code === CloseCode.CONSENTED && others.length === 1) {
+        this.rank(others[0]);
+        this.endMatch();
+      } else if (
+        this.state.currentTurn === leaver.userId &&
+        (code === CloseCode.CONSENTED || this.state.turnDurationMs === 0)
+      ) {
+        this.endTurn(leaver);
+      }
+      if (code === CloseCode.CONSENTED) this.vacant.set(leaver.seat, leaver);
+    }
+    super.onLeave(client, code);
+  }
+
+  /** The newcomer plays the leaver's colour, pawns where they were. */
+  protected override onSeatTakenOver(lobbyPlayer: LobbyPlayerLike) {
+    const player = lobbyPlayer as LudoPlayer;
+    const left = this.vacant.get(player.seat);
+    if (!left) return;
+    this.vacant.delete(player.seat);
+
+    const color = left.color as LudoColor;
+    player.color = color;
+    player.finished = left.finished;
+    for (const { index, position } of left.pieces) {
+      const piece = new LudoPieceSchema();
+      piece.index = index;
+      // An opponent moved onto that cell meanwhile: back to the base, as two
+      // colours never share one.
+      piece.position = this.isTakenByOther(color, position) ? -1 : position;
+      player.pieces.push(piece);
+    }
+  }
+
+  private isTakenByOther(color: LudoColor, position: number): boolean {
+    const { track } = this;
+    const onRing = (at: number) => at >= 0 && at < track.homeColumnStart;
+    if (!onRing(position)) return false;
+    const cell = track.ringIndexOf(color, position);
+    if (track.isSafeCell(cell)) return false;
+    return this.seatedPlayers().some((other) =>
+      other.pieces.some(
+        (piece) =>
+          onRing(piece.position) &&
+          track.ringIndexOf(other.color, piece.position) === cell,
+      ),
+    );
+  }
+
+  protected override placeOf(player: LobbyPlayerLike): number {
+    return (player as LudoPlayer).place;
+  }
+
+  private stillPlaying(): LudoPlayer[] {
+    return [...this.state.players.values()].filter((player) => !player.place);
+  }
+
+  /** Gives a player the next place; the first one wins the match. */
+  private rank(player: LudoPlayer) {
+    player.place = this.state.players.size - this.stillPlaying().length + 1;
+    if (player.place === 1) this.state.winnerUserId = player.userId;
+  }
+
+  /**
+   * Four pawns home. The match goes on while a share of the stakes is still
+   * to be won: without a stake, that is only the first place.
+   */
+  private arrive(player: LudoPlayer) {
+    this.rank(player);
+    const others = this.stillPlaying();
+    if (player.place < this.state.stake.split.length && others.length > 1) {
+      this.broadcast("playerArrived", {
+        userId: player.userId,
+        name: player.name,
+        place: player.place,
+      });
+      this.endTurn(player);
+      return;
+    }
+    if (others.length === 1 && others[0].connected) this.rank(others[0]);
+    this.endMatch();
+  }
+
+  private endMatch() {
+    const { winnerUserId } = this.state;
+    this.finishMatch();
+    this.turnTimeout?.clear();
+    this.syncBots();
+    this.broadcast("gameFinished", { winnerUserId });
+  }
+
   public override async onDispose() {
     this.botDriver.dispose();
     this.turnTimeout?.clear();
-    this.countdownTimer?.clear();
     await super.onDispose();
   }
 
@@ -485,11 +557,15 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
       (a, b) => a.seat - b.seat,
     );
     const currentIndex = roster.findIndex((p) => p.userId === player.userId);
-    let next = roster[(currentIndex + 1) % roster.length];
-    for (let step = 1; step <= roster.length; step++) {
-      next = roster[(currentIndex + step) % roster.length];
-      if (next && next.finished < PIECES_PER_PLAYER) break;
-    }
+    // Next seats first, the player who just played last.
+    const order = [
+      ...roster.slice(currentIndex + 1),
+      ...roster.slice(0, currentIndex + 1),
+    ].filter((p) => p.finished < PIECES_PER_PLAYER);
+    // Without a turn clock nothing would ever skip an absent player.
+    const next =
+      order.find((p) => p.connected || this.state.turnDurationMs > 0) ??
+      order[0];
 
     this.extraRolls = 0;
     this.state.diceValue = 0;

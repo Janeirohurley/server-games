@@ -23,7 +23,13 @@ import type { RealtimeIdentity } from "../auth/verify-token.js";
 import type { GameDefinition } from "../games/registry.js";
 import { RoomChat, type RoomChatRequest } from "./room-chat.js";
 import { roomSnapshotStore, SNAPSHOT_TTL_MS } from "./room-snapshot-store.js";
-import { reportMatchFinished, type ParticipantReport } from "../profile/profile-reporting.js";
+import { readStake, termsOf } from "../stakes/stake.js";
+import { fundSeats, refundStakes } from "../stakes/stake-client.js";
+import {
+  reportMatchFinished,
+  type ParticipantReport,
+  type StakePayout,
+} from "../profile/profile-reporting.js";
 import {
   claimBots,
   releaseBots,
@@ -38,6 +44,8 @@ import {
  * blip does not eject someone from the match.
  */
 const RECONNECTION_GRACE_SECONDS = 30;
+/** Full-screen "Prêts ?" pause before every match: nobody starts cold. */
+const START_COUNTDOWN_SECONDS = 3;
 const JOIN_REQUEST_TTL_MS = 10 * 60 * 1_000;
 const JOIN_REQUEST_SWEEP_MS = 30 * 1_000;
 const CLOSED_ROOM_RETENTION_MS = 24 * 60 * 60 * 1_000;
@@ -86,6 +94,8 @@ export type DepartureKind =
 export interface LobbySettingsInput {
   targetPlayers?: number;
   turnDurationMs?: number;
+  /** `{ amount, split }`, see stakes/stake.ts. */
+  stake?: unknown;
 }
 
 /**
@@ -154,7 +164,19 @@ export abstract class BaseGameRoom<
   private readonly brainConfigs = new Map<string, BrainConfig>();
   /** Per-room grace (constructor default; onCreate may narrow it). */
   protected reconnectionGraceSeconds = RECONNECTION_GRACE_SECONDS;
+  /**
+   * Length of the countdown before the match. Public and editable only for
+   * the tests, which need not wait three seconds.
+   */
+  public startCountdownMs = START_COUNTDOWN_SECONDS * 1_000;
+  /** Set between the host's start request and the actual flip to PLAYING. */
+  private countdownTimer?: Delayed;
   private started = false;
+  /** Between the end of the countdown and the start: the stakes are paid. */
+  private funding = false;
+  /** Stakes are held by the platform: they must be paid out or given back. */
+  private unsettled = false;
+  private disposed = false;
   private closed = false;
   private closing = false;
   private closedRetentionExpired = false;
@@ -443,7 +465,18 @@ export abstract class BaseGameRoom<
     }
 
     const acceptedRequest = this.latestJoinRequestResult(identity.userId, "accepted");
-    if (acceptedRequest) {
+    if (acceptedRequest && this.seatsOpen()) {
+      if (!(await this.payForSeat(identity.userId))) {
+        this.clearJoinRequestResults(identity.userId, "accepted");
+        this.addSpectator(identity, client.sessionId);
+        this.sendChatSnapshot(client);
+        client.send("joinRequestRejected", {
+          userId: identity.userId,
+          requestId: acceptedRequest.requestId,
+          reason: "no-tokens",
+        });
+        return;
+      }
       this.seatPlayer(identity, client.sessionId);
       client.send("joinRequestApproved", acceptedRequest);
       this.sendChatSnapshot(client);
@@ -477,13 +510,24 @@ export abstract class BaseGameRoom<
       return;
     }
 
-    if (this.started) {
-      // Matches in progress do not accept new players at all; watching
+    if (this.hasLeft(identity.userId)) {
+      throw new ServerError(4_013, "You left this match — join as spectator");
+    }
+    if (!this.seatsOpen()) {
+      // Most matches in progress do not accept new players; watching
       // remains available (section 13).
       throw new ServerError(4_010, "Match already started — join as spectator");
     }
     if (this.state.players.size + this.acceptedSeatReservations() >= this.state.targetPlayers) {
       throw new ServerError(4_011, "Room is full — join as spectator");
+    }
+
+    if (this.state.stake.amount > 0) {
+      // Nobody asks for a seat without having read the stake: they look on
+      // first, then say yes to it (`requestJoinAsPlayer`).
+      this.addSpectator(identity, client.sessionId);
+      this.sendChatSnapshot(client);
+      return;
     }
 
     await this.enqueueJoinRequest(identity);
@@ -595,7 +639,7 @@ export abstract class BaseGameRoom<
       // Join requests (section 5).
       requestJoinAsPlayer: (
         client: Client,
-        message: { requestId?: string },
+        message: { requestId?: string; agreed?: string },
       ) => this.handleJoinRequest(client, message),
       cancelJoinRequest: (client: Client) => this.handleCancelRequest(client),
 
@@ -745,7 +789,16 @@ export abstract class BaseGameRoom<
    * `super.onDispose()` so the buffer is dropped with the room.
    */
   public async onDispose() {
+    this.disposed = true;
+    // Everyone went away mid-match: those already ranked keep their result,
+    // otherwise the stakes go back.
+    if (this.unsettled) {
+      await (this.state.winnerUserId
+        ? this.reportMatchOutcome()
+        : this.giveStakesBack());
+    }
     await this.releaseBotLeases();
+    this.countdownTimer?.clear();
     this.keepAliveReaper?.clear();
     this.keepAliveReaper = undefined;
     this.joinRequestSweep?.clear();
@@ -756,14 +809,124 @@ export abstract class BaseGameRoom<
     }
   }
 
-  /** Delegated lifecycle message: admin asks to start. */
+  /**
+   * Delegated lifecycle message: admin asks to start. Everyone gets a
+   * countdown first; the match (and its first turn clock) only starts once
+   * it elapses, if the table can still start by then.
+   */
   protected handleStartGame(client: Client) {
     if (!this.isAdmin(client.sessionId)) return;
     if (!this.canStart()) return;
+    // A start is already scheduled, or being paid.
+    if (this.countdownTimer || this.funding) return;
 
+    this.broadcast("countdown", { seconds: this.startCountdownMs / 1_000 });
+    this.countdownTimer = this.clock.setTimeout(() => {
+      this.countdownTimer = undefined;
+      void this.launch();
+    }, this.startCountdownMs);
+  }
+
+  private async launch() {
+    // Someone may have left, or the host changed the table, meanwhile.
+    if (!this.canStart()) {
+      this.broadcast("countdownCancelled", {});
+      return;
+    }
+    if (this.state.stake.amount > 0 && !(await this.collectStakes())) return;
     this.onBeforeStart();
-    if (!this.startMatch()) return;
+    this.startMatch();
     this.broadcast("gameStarted", {});
+  }
+
+  /**
+   * Everyone pays at the very start, all or nobody: a table that waits, or
+   * empties, never holds anyone's tokens.
+   */
+  private async collectStakes(): Promise<boolean> {
+    const { stake, players } = this.state;
+    const userIds = [...players.values()].map(({ userId }) => userId);
+    this.funding = true;
+    try {
+      const paid = await fundSeats({
+        roomId: this.roomId,
+        gameId: this.game.id,
+        stake: stake.amount,
+        split: [...stake.split],
+        userIds,
+      });
+      if (paid.ok === false) {
+        const userId = "userId" in paid ? paid.userId : "";
+        this.broadcast("startRefused", {
+          reason: paid.reason,
+          userId,
+          name: players.get(userId)?.name ?? "",
+        });
+        // No answer does not mean nothing was taken.
+        if (paid.reason === "unavailable") await refundStakes(this.roomId);
+        return false;
+      }
+      const unchanged =
+        !this.disposed &&
+        this.canStart() &&
+        players.size === userIds.length &&
+        userIds.every((userId) => players.get(userId));
+      if (!unchanged) {
+        this.broadcast("countdownCancelled", {});
+        await refundStakes(this.roomId);
+        return false;
+      }
+      this.unsettled = true;
+      stake.pot = stake.amount * userIds.length;
+      return true;
+    } finally {
+      this.funding = false;
+    }
+  }
+
+  /** A newcomer taking over a seat pays like the others did. */
+  private async payForSeat(userId: string): Promise<boolean> {
+    const { stake } = this.state;
+    if (!this.started || stake.amount === 0) return true;
+    const paid = await fundSeats({
+      roomId: this.roomId,
+      gameId: this.game.id,
+      stake: stake.amount,
+      split: [...stake.split],
+      userIds: [userId],
+    });
+    if (paid.ok === true && this.seatsOpen()) {
+      stake.pot += stake.amount;
+      return true;
+    }
+    // The match ended meanwhile, or the platform did not answer.
+    if (paid.ok === true || paid.reason === "unavailable") {
+      await refundStakes(this.roomId, userId);
+    }
+    return false;
+  }
+
+  /**
+   * The stake no longer moves once anyone else sits or has asked to: they
+   * said yes to that one. The computer does not stake.
+   */
+  private stakeOpen(): boolean {
+    return (
+      !this.countdownTimer &&
+      !this.funding &&
+      this.botsRequested === 0 &&
+      this.state.players.size <= 1 &&
+      this.state.pendingPlayerRequests.size === 0 &&
+      this.joinRequestRegistrations.size === 0 &&
+      this.acceptedSeatReservations() === 0
+    );
+  }
+
+  private setStake({ amount, split }: { amount: number; split: number[] }) {
+    const { stake } = this.state;
+    stake.amount = amount;
+    stake.split.clear();
+    stake.split.push(...split);
   }
 
   /** Deliberate leave via UI. The client has double-confirmed already. */
@@ -797,7 +960,19 @@ export abstract class BaseGameRoom<
         requested <= this.state.maxPlayers &&
         requested >= this.state.players.size && // never shrink below seated
         (!allowed || allowed.includes(requested));
-      if (valid) this.state.targetPlayers = requested;
+      const { stake } = this.state;
+      // Fewer players than shares: the first takes everything again, unless
+      // others already said yes to those shares.
+      const tooManyShares = stake.split.length > requested;
+      if (valid && !(tooManyShares && !this.stakeOpen())) {
+        this.state.targetPlayers = requested;
+        if (tooManyShares) this.setStake({ amount: stake.amount, split: [100] });
+      }
+    }
+
+    if (message?.stake !== undefined && this.stakeOpen()) {
+      const next = readStake(message.stake, this.state.targetPlayers);
+      if (next) this.setStake(next);
     }
 
     // Game-specific knobs (Ludo's turn budget, future rule toggles).
@@ -816,7 +991,7 @@ export abstract class BaseGameRoom<
   /** A user asks for a player seat — lands in the approval queue. */
   private async handleJoinRequest(
     client: Client,
-    message: { requestId?: string } = {},
+    message: { requestId?: string; agreed?: string } = {},
   ) {
     const identity = this.identities.get(client.sessionId);
     if (!identity) return;
@@ -842,9 +1017,9 @@ export abstract class BaseGameRoom<
     // notification — that is exactly what "il refait la demande" must
     // produce. Duplicate requests are harmless: one map entry keyed by
     // userId, always pointing at the newest ask.
-    if (this.closed || this.closing || this.started) {
+    if (!this.seatsOpen() || this.hasLeft(identity.userId)) {
       client.send("joinRequestRejected", {
-        reason: "room-unavailable",
+        reason: this.hasLeft(identity.userId) ? "left-match" : "room-unavailable",
         requestId: message.requestId,
       });
       return;
@@ -852,6 +1027,14 @@ export abstract class BaseGameRoom<
     if (this.state.players.size + this.acceptedSeatReservations() >= this.state.targetPlayers) {
       client.send("joinRequestRejected", {
         reason: "room-full",
+        requestId: message.requestId,
+      });
+      return;
+    }
+    const { stake } = this.state;
+    if (stake.amount > 0 && message.agreed !== termsOf(stake)) {
+      client.send("joinRequestRejected", {
+        reason: "stake-changed",
         requestId: message.requestId,
       });
       return;
@@ -908,7 +1091,7 @@ export abstract class BaseGameRoom<
     if (message?.requestId && message.requestId !== request.requestId) return;
 
     // Section 6 — validate before seating.
-    if (this.closed || this.started) {
+    if (!this.seatsOpen()) {
       client.send("joinRequestRejected", { reason: "room-unavailable" });
       return;
     }
@@ -923,6 +1106,19 @@ export abstract class BaseGameRoom<
       name: request.name,
     };
     const requesterSession = this.sessionIdOfUser(userId);
+    if (requesterSession && !(await this.payForSeat(userId))) {
+      if (!this.state.pendingPlayerRequests.get(userId)) return;
+      this.state.pendingPlayerRequests.delete(userId);
+      this.recordJoinRequestResult(request, "rejected", "no-tokens");
+      this.broadcast("joinRequestRejected", {
+        userId,
+        requestId: request.requestId,
+        name: request.name,
+        reason: "no-tokens",
+      });
+      this.refreshMetadata();
+      return;
+    }
     if (!(await this.persistJoinRequestTransition(request, "accepted", "approved"))) {
       this.sendJoinRequestDecisionFailure(client);
       return;
@@ -1035,6 +1231,9 @@ export abstract class BaseGameRoom<
     this.closed = true;
     this.closing = false;
     this.autoDispose = false;
+    this.settleMatchOnClose();
+    // No result came out of it.
+    if (this.unsettled) void this.giveStakesBack();
     this.state.phase = LIFECYCLE.CLOSED;
     // A closed room must not hold bot leases for its whole retention
     // window; free the pool now (best-effort — the platform's stale
@@ -1047,6 +1246,33 @@ export abstract class BaseGameRoom<
     this.refreshMetadata(false);
     this.broadcast("roomClosed", {});
     this.scheduleClosedRoomCleanup();
+  }
+
+  /**
+   * Closing the table mid-match is the host giving up, like leaving: a loss
+   * for them. An only opponent wins; several are left even, since nobody
+   * beat the others. With no opponent present there is nobody to give up to.
+   */
+  private settleMatchOnClose() {
+    if (this.state.phase !== LIFECYCLE.PLAYING) return;
+    const host = this.state.players.get(this.state.hostUserId);
+    const others = [...this.state.players.values()].filter((p) => p !== host);
+    const { winnerUserId } = this.state;
+    if (!host) return;
+    if (!winnerUserId && !others.some((player) => player.connected)) return;
+
+    if (!this.placeOf(host)) {
+      this.leavers.push(this.participantReport(host, "loss"));
+    }
+    if (!winnerUserId && others.length === 1) {
+      this.state.winnerUserId = others[0].userId;
+    }
+    void this.reportMatchOutcome();
+  }
+
+  private giveStakesBack(): Promise<void> {
+    this.unsettled = false;
+    return refundStakes(this.roomId);
   }
 
   /** Participant record by session id (players or spectators). */
@@ -1066,6 +1292,28 @@ export abstract class BaseGameRoom<
       if (player.sessionId === sessionId) return player;
     }
     return undefined;
+  }
+
+  /**
+   * The seated player a final leave takes out of a running match: they left
+   * on purpose, or never came back within the grace. Undefined for anyone
+   * else, including a player who came back through a page reload. Call it
+   * BEFORE `super.onLeave`, which forgets the session. They count as absent
+   * from then on: a result settled right now must not rank them.
+   */
+  protected departingPlayer(
+    client: Client,
+    code?: number,
+  ): LobbyPlayerLike | undefined {
+    if (this.state.phase !== LIFECYCLE.PLAYING) return undefined;
+    if (code === CloseCode.CONSENTED) {
+      const player = this.playerBySession(client.sessionId);
+      if (player) player.connected = false;
+      return player;
+    }
+    const identity = this.identities.get(client.sessionId);
+    const player = identity && this.state.players.get(identity.userId);
+    return player && !player.connected ? player : undefined;
   }
 
   /** Player record by platform user id. */
@@ -1168,6 +1416,23 @@ export abstract class BaseGameRoom<
    */
   private matchStartedAt = 0;
 
+  /** Players who left the running match: a loss, reported with the others. */
+  private readonly leavers: ParticipantReport[] = [];
+
+  private participantReport(
+    player: LobbyPlayerLike,
+    outcome: ParticipantReport["outcome"],
+  ): ParticipantReport {
+    return {
+      userId: player.userId,
+      outcome,
+      seat: player.seat,
+      durationSeconds: this.matchStartedAt
+        ? Math.max(0, Math.round((Date.now() - this.matchStartedAt) / 1_000))
+        : 0,
+    };
+  }
+
   /**
    * Transition to FINISHED once a game subclass completed its match.
    *
@@ -1178,26 +1443,47 @@ export abstract class BaseGameRoom<
    * report anything themselves; profile code never touches game rules.
    */
   protected finishMatch() {
+    // A turn clock may still run out after the host closed the table.
+    if (this.closed) return;
     this.state.phase = LIFECYCLE.FINISHED;
     this.refreshMetadata();
-    this.reportMatchOutcome();
+    void this.reportMatchOutcome();
+  }
+
+  /**
+   * The rank a player already holds, 0 while they are still competing. Games
+   * that rank more than a winner override it.
+   */
+  protected placeOf(player: LobbyPlayerLike): number {
+    return player.userId === this.state.winnerUserId ? 1 : 0;
   }
 
   /**
    * Derive win/loss/draw for every seated player and hand the result
-   * to the platform. Guests (no account) are skipped: they have no
+   * to the platform, along with those who left on the way. Guests (no account) are skipped: they have no
    * profile. Bots are reported like any account — each holds a real
    * gamer profile and earns the same stats, rating and XP a human seat
    * does. Reporting failures never propagate.
+   *
+   * The places share the stakes. Those still competing at the end are even,
+   * right after the last one ranked; the absent ones get no place.
    */
-  private reportMatchOutcome(): void {
+  private async reportMatchOutcome(): Promise<void> {
     const winnerUserId = this.state.winnerUserId;
-    const participants: ParticipantReport[] = [];
+    const participants = [...this.leavers];
+    const nextPlace =
+      1 +
+      [...this.state.players.values()].filter((player) => this.placeOf(player))
+        .length;
+    const staked = this.unsettled;
+    this.unsettled = false;
 
     for (const player of this.state.players.values()) {
       // Guests can never hold a seat, but a defensive skip keeps a
       // future schema change from creating ghost profiles.
       if (player.userId.startsWith("guest-")) continue;
+      // The host who closed the table still has a seat, and already a loss.
+      if (this.leavers.some(({ userId }) => userId === player.userId)) continue;
 
       const outcome =
         !winnerUserId
@@ -1206,21 +1492,14 @@ export abstract class BaseGameRoom<
             ? "win"
             : "loss";
 
-      const durationSeconds = this.matchStartedAt
-        ? Math.max(0, Math.round((Date.now() - this.matchStartedAt) / 1_000))
-        : 0;
-
-      participants.push({
-        userId: player.userId,
-        outcome,
-        seat: player.seat,
-        durationSeconds,
-      });
+      const place =
+        this.placeOf(player) || (player.connected ? nextPlace : undefined);
+      participants.push({ ...this.participantReport(player, outcome), place });
     }
 
     if (participants.length === 0) return;
 
-    void reportMatchFinished({
+    const payouts = await reportMatchFinished({
       gameId: this.game.id,
       roomId: this.roomId,
       participants,
@@ -1228,7 +1507,35 @@ export abstract class BaseGameRoom<
       // reportMatchFinished already swallows errors; belt and braces —
       // a reporting bug must never take the room down.
       console.error("[profile] match report crashed:", error);
+      return [] as StakePayout[];
     });
+    if (!staked || this.disposed) return;
+    for (const { userId, amountMinor } of payouts) {
+      this.state.stake.payouts.set(userId, amountMinor);
+    }
+  }
+
+  /**
+   * Can a newcomer take over the seat of a player who left mid-match? Off by
+   * default: a game says yes only when it can hand over a position.
+   */
+  protected readonly takesReplacements: boolean = false;
+
+  /** Hook: a newcomer sits down mid-match, hand them the leaver's position. */
+  protected onSeatTakenOver(_player: LobbyPlayerLike) {}
+
+  /** May someone still ask for a seat? The head count is checked apart. */
+  private seatsOpen(): boolean {
+    if (this.closed || this.closing) return false;
+    return (
+      !this.started ||
+      (this.takesReplacements && this.state.phase === LIFECYCLE.PLAYING)
+    );
+  }
+
+  /** Leaving a match is final: it already counts as a loss. */
+  private hasLeft(userId: string): boolean {
+    return this.leavers.some((leaver) => leaver.userId === userId);
   }
 
   /** Subclass hook called right before the phase flips to PLAYING. */
@@ -1400,7 +1707,7 @@ export abstract class BaseGameRoom<
   }
 
   private async applyJoinRequestExpirations() {
-    if (this.closed || this.started) return;
+    if (!this.seatsOpen()) return;
     const now = Date.now();
     let changed = false;
     for (const request of [...this.state.pendingPlayerRequests.values()]) {
@@ -1510,6 +1817,7 @@ export abstract class BaseGameRoom<
     player.sessionId = sessionId;
     player.seat = seat;
     player.connected = true;
+    if (this.started) this.onSeatTakenOver(player);
     this.state.players.set(identity.userId, player);
 
     // The admin keeps admin rights regardless of seat order; hostUserId
@@ -1518,6 +1826,7 @@ export abstract class BaseGameRoom<
       this.state.hostUserId = identity.userId;
     }
     this.refreshReadiness();
+    if (this.started) this.refreshMetadata();
   }
 
   /** Reattach a live session to a held player record (reconnection). */
@@ -1732,8 +2041,17 @@ export abstract class BaseGameRoom<
     if (player && player.sessionId === sessionId) {
       if (kind === "consented" || kind === "evicted") {
         const name = player.name;
-        this.state.players.delete(userId);
-        this.clearJoinRequestResults(userId, "accepted");
+        const playing = this.state.phase === LIFECYCLE.PLAYING;
+        if (playing && this.placeOf(player)) {
+          // Their result is known: they may go without losing it, and nobody
+          // takes over a seat with nothing left to play.
+          player.connected = false;
+          player.sessionId = "";
+        } else {
+          if (playing) this.leavers.push(this.participantReport(player, "loss"));
+          this.state.players.delete(userId);
+          this.clearJoinRequestResults(userId, "accepted");
+        }
         this.broadcast("playerLeft", { userId, name });
 
         // Admin left without closing: transfer to the most senior
@@ -1742,7 +2060,9 @@ export abstract class BaseGameRoom<
           // A bot is never host: hand the room to the most senior HUMAN
           // left (a bot cannot approve joins or start the match).
           const nextAdmin = [...this.state.players.values()]
-            .filter((candidate) => !candidate.isBot)
+            .filter(
+              (candidate) => !candidate.isBot && candidate.userId !== userId,
+            )
             .sort((a, b) => a.seat - b.seat)[0];
           this.state.hostUserId = nextAdmin?.userId ?? "";
           if (nextAdmin) {
@@ -1751,6 +2071,9 @@ export abstract class BaseGameRoom<
         }
 
         this.refreshReadiness();
+        // Readiness is settled once the match runs; the list still needs the
+        // new head count and host.
+        if (this.started) this.refreshMetadata();
         return;
       }
 
@@ -1888,18 +2211,21 @@ export abstract class BaseGameRoom<
   /**
    * Push the numbers the match list shows into room metadata — plus
    * the participant ids, which the platform resolves into presence
-   * ("● En ligne", "🎮 En train de jouer"). Ids only: no names, no
-   * profile data — the profile stays the platform's business.
+   * ("● En ligne", "🎮 En train de jouer"). The host's display name is the
+   * only name published: it is how people recognise a table in the list.
    */
   private refreshMetadata(persist = true) {
     this.setMetadata({
       gameId: this.state.gameId,
       gameName: this.state.gameName,
+      hostName: this.state.players.get(this.state.hostUserId)?.name ?? "",
       targetPlayers: this.state.targetPlayers,
       players: this.state.players.size,
       maxPlayers: this.state.maxPlayers,
       spectators: this.state.spectators.size,
       phase: this.state.phase,
+      stake: this.state.stake.amount,
+      split: [...this.state.stake.split],
       // Bots are excluded from presence: a bot is not a person to show
       // "En ligne", and the platform has no profile surface for it.
       playerIds: [...this.state.players.values()]
@@ -2045,6 +2371,9 @@ export abstract class BaseGameRoom<
     state.phase = readString(source.phase, LIFECYCLE.WAITING);
     state.startedAt = readNumber(source.startedAt, 0);
     state.hostUserId = readString(source.hostUserId, "");
+    this.setStake(
+      readStake(source.stake, state.targetPlayers) ?? { amount: 0, split: [100] },
+    );
     if (typeof source.turnDurationMs === "number") {
       state.turnDurationMs = Math.max(0, Math.trunc(source.turnDurationMs));
     }

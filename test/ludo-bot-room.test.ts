@@ -238,6 +238,95 @@ describe("LudoRoom — bot play", () => {
     }
   });
 
+  for (const game of ["chess", "checkers", "rally", "ludo", "tetris"]) {
+    // Three seats where the game allows it: the match outlives the leaver.
+    const names = ["ludo", "tetris"].includes(game) ? ["a", "b", "c"] : ["a", "b"];
+
+    it(`${game}: leaving a running match counts as a loss, once`, async () => {
+      const reports: Array<{
+        participants: Array<{ userId: string; outcome?: string }>;
+      }> = [];
+      const restore = installPlatformStub({ reports });
+      try {
+        const room = (await colyseus.createRoom(game, {
+          targetPlayers: names.length,
+        })) as LudoRoom;
+        room.startCountdownMs = 0;
+        const clients = [];
+        for (const name of names) {
+          clients.push(
+            await colyseus.connectTo(room, { token: await mintToken(name, name) }),
+          );
+          if (clients.length > 1) clients[0].send("approveJoin", { userId: name });
+          assert.ok(await waitFor(() => room.state.players.size === clients.length));
+        }
+        clients[0].send("startGame", {});
+        assert.ok(await waitFor(() => room.state.phase === "playing"));
+
+        // Everyone leaves in turn; the last one standing has won.
+        for (const client of clients.slice(0, -1)) await client.leave(true);
+        assert.ok(await waitFor(() => reports.length > 0), "a report was sent");
+        await clients.at(-1)?.leave(true);
+        await tick();
+
+        assert.strictEqual(reports.length, 1);
+        assert.deepStrictEqual(
+          Object.fromEntries(
+            reports[0].participants.map((p) => [p.userId, p.outcome]),
+          ),
+          Object.fromEntries(
+            names.map((name) => [name, name === names.at(-1) ? "win" : "loss"]),
+          ),
+        );
+        assert.strictEqual(reports[0].participants.length, names.length);
+      } finally {
+        restore();
+      }
+    });
+  }
+
+  for (const names of [["a", "b"], ["a", "b", "c"]]) {
+    it(`closing a running table of ${names.length} is a loss for the host`, async () => {
+      const reports: Array<{
+        participants: Array<{ userId: string; outcome?: string }>;
+      }> = [];
+      const restore = installPlatformStub({ reports });
+      try {
+        const room = (await colyseus.createRoom("ludo", {
+          targetPlayers: names.length,
+        })) as LudoRoom;
+        room.startCountdownMs = 0;
+        const clients = [];
+        for (const name of names) {
+          clients.push(
+            await colyseus.connectTo(room, { token: await mintToken(name, name) }),
+          );
+          if (clients.length > 1) clients[0].send("approveJoin", { userId: name });
+          assert.ok(await waitFor(() => room.state.players.size === clients.length));
+        }
+        clients[0].send("startGame", {});
+        assert.ok(await waitFor(() => room.state.phase === "playing"));
+        clients[0].send("closeRoom", {});
+        assert.ok(await waitFor(() => reports.length > 0), "a report was sent");
+        // A clock running out later must not reopen or report the match.
+        (room as unknown as { finishMatch: () => void }).finishMatch();
+        await clients[1].leave(true);
+        await tick();
+
+        assert.strictEqual(room.state.phase, "closed");
+        assert.strictEqual(reports.length, 1);
+        assert.deepStrictEqual(
+          reports[0].participants.map((p) => [p.userId, p.outcome]),
+          names.length === 2
+            ? [["a", "loss"], ["b", "win"]]
+            : [["a", "loss"], ["b", "draw"], ["c", "draw"]],
+        );
+      } finally {
+        restore();
+      }
+    });
+  }
+
   it("drives an ordinary account when a brain is attached to it", async () => {
     // A brain is a controller, not an identity. Here no bot is claimed from
     // the pool at all: the seat belongs to Alice, an ordinary account, and a

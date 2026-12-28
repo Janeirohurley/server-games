@@ -101,11 +101,14 @@ const server = defineServer({
               metadata: {
                 gameId: String(room.metadata?.gameId ?? gameId),
                 gameName: String(room.metadata?.gameName ?? gameId),
+                hostName: String(room.metadata?.hostName ?? ""),
                 targetPlayers: Number(room.metadata?.targetPlayers ?? 0),
                 players: Number(room.metadata?.players ?? 0),
                 maxPlayers: Number(room.metadata?.maxPlayers ?? 0),
                 spectators: Number(room.metadata?.spectators ?? 0),
                 phase: String(room.metadata?.phase ?? LIFECYCLE.WAITING),
+                stake: Number(room.metadata?.stake ?? 0),
+                split: room.metadata?.split ?? [100],
               },
             })),
         };

@@ -16,7 +16,7 @@ async function mintToken(userId: string, name: string): Promise<string> {
 }
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const tick = () => wait(60);
+const tick = () => wait(120);
 
 describe("RallyRoom", () => {
   let colyseus: TestServer;
@@ -26,10 +26,13 @@ describe("RallyRoom", () => {
     await colyseus.cleanup();
   });
 
-  async function seatTwo() {
+  async function seatTwo(reconnectionGrace?: number) {
     const room = (await colyseus.createRoom("rally", {
       targetPlayers: 2,
+      reconnectionGrace,
     })) as RallyRoom;
+    // The countdown has its own test, no need to sit through it here.
+    room.startCountdownMs = 0;
     const alice = await colyseus.connectTo(room, {
       token: await mintToken("user-a", "Alice"),
     });
@@ -129,6 +132,8 @@ describe("RallyRoom", () => {
     const a = (await colyseus.createRoom("rally", { targetPlayers: 2 })) as RallyRoom;
     const b = (await colyseus.createRoom("rally", { targetPlayers: 2 })) as RallyRoom;
 
+    a.startCountdownMs = 0;
+
     const alice = await colyseus.connectTo(a, { token: await mintToken("user-a", "Alice") });
     await colyseus.connectTo(a, { token: await mintToken("user-b", "Bob") });
     const carol = await colyseus.connectTo(b, { token: await mintToken("user-c", "Carol") });
@@ -161,6 +166,91 @@ describe("RallyRoom", () => {
     const frozen = room.state.ballZ;
     await wait(200);
     assert.strictEqual(room.state.ballZ, frozen, "no stepping after disposal");
+  });
+
+  it("gives the match to whoever stays when the other leaves", async () => {
+    const { room, alice, bob } = await seatTwo();
+    alice.send("startGame", {});
+    await tick();
+    const finished: { winnerUserId: string }[] = [];
+    bob.onMessage("gameFinished", (m: { winnerUserId: string }) => finished.push(m));
+
+    await alice.leave(true);
+    await tick();
+
+    assert.strictEqual(room.state.phase, "finished");
+    assert.strictEqual(room.state.matchState, "over");
+    assert.strictEqual(room.state.winnerUserId, "user-b");
+    assert.deepStrictEqual(finished, [{ winnerUserId: "user-b" }]);
+  });
+
+  it("holds the match for a lost connection, then gives it to the other", async () => {
+    const { room, alice, bob } = await seatTwo(2);
+    alice.send("startGame", {});
+    await tick();
+
+    bob.connection.close();
+    await tick();
+    assert.strictEqual(room.state.phase, "playing", "the grace is still running");
+
+    await wait(2_300);
+    assert.strictEqual(room.state.phase, "finished");
+    assert.strictEqual(room.state.winnerUserId, "user-a");
+  });
+
+  it("a spectator leaving changes nothing", async () => {
+    const { room, alice } = await seatTwo();
+    const carol = await colyseus.connectTo(room, {
+      token: await mintToken("user-c", "Carol"),
+      mode: "watch",
+    });
+    alice.send("startGame", {});
+    await tick();
+
+    await carol.leave(true);
+    await tick();
+    assert.strictEqual(room.state.phase, "playing");
+  });
+
+  it("counts down before the start, and calls it off if someone leaves", async () => {
+    const { room, alice, bob } = await seatTwo();
+    room.startCountdownMs = 300;
+    const seen: string[] = [];
+    alice.onMessage("countdown", () => seen.push("countdown"));
+    alice.onMessage("countdownCancelled", () => seen.push("cancelled"));
+    alice.onMessage("gameStarted", () => seen.push("started"));
+
+    alice.send("startGame", {});
+    await tick();
+    assert.strictEqual(room.state.phase, "ready");
+    await bob.leave(true);
+    await wait(400);
+
+    assert.strictEqual(room.state.phase, "waiting");
+    assert.deepStrictEqual(seen, ["countdown", "cancelled"]);
+  });
+
+  it("keeps the microphones as they were when the match starts", async () => {
+    const { room, alice } = await seatTwo();
+    alice.send("voice:mute", { muted: false });
+    alice.send("voice:admin-mute", { userId: "user-b", muted: true });
+    await tick();
+    alice.send("startGame", {});
+    await tick();
+
+    assert.strictEqual(room.state.phase, "playing");
+    assert.strictEqual(room.state.players.get("user-a")?.voiceMuted, false);
+    assert.strictEqual(room.state.players.get("user-b")?.adminMuted, true);
+  });
+
+  it("publishes the host's name for the table list, through a transfer", async () => {
+    const { room, alice } = await seatTwo();
+    assert.strictEqual(room.metadata?.hostName, "Alice");
+    alice.send("startGame", {});
+    await tick();
+    await alice.leave(true);
+    await tick();
+    assert.strictEqual(room.metadata?.hostName, "Bob");
   });
 
   it("carries the room chat like every other game", async () => {

@@ -12,8 +12,6 @@ import {
 } from "./tetris-state.js";
 import { TetrisMatch } from "./tetris-match.js";
 
-/** Pause plein écran avant le départ, comme au Ludo : personne ne joue à froid. */
-const START_COUNTDOWN_SECONDS = 3;
 /**
  * Cadence de la boucle de gravité. Le délai de chute le plus court est de
  * 160 ms (niveau 6) : un pas de 40 ms garde la gravité précise à ~25 %.
@@ -47,16 +45,10 @@ export class TetrisRoom extends BaseGameRoom<TetrisState> {
 
   state = new TetrisStateSchema();
 
-  /**
-   * Durée du compte à rebours avant le départ. Publique et modifiable
-   * uniquement pour les tests, qui n'ont pas à attendre trois secondes.
-   */
-  public startCountdownMs = START_COUNTDOWN_SECONDS * 1_000;
-
   private match?: TetrisMatch;
   private loop?: Delayed;
-  private countdownTimer?: Delayed;
-  private countdownActive = false;
+  /** Partis en plein match : classés sur le plateau, mais sans rien gagner. */
+  private readonly forfeits = new Set<string>();
 
   constructor() {
     super();
@@ -83,35 +75,8 @@ export class TetrisRoom extends BaseGameRoom<TetrisState> {
     return this.state.minPlayers;
   }
 
-  /**
-   * L'admin lance la partie : compte à rebours diffusé à tous, puis départ.
-   * Même schéma que le Ludo — le départ réel n'a lieu qu'à la fin du compte
-   * à rebours, et seulement si la table est toujours démarrable à cet instant
-   * (un joueur peut être parti entre-temps).
-   */
-  protected override handleStartGame(client: Client) {
-    if (!this.isAdmin(client.sessionId)) return;
-    if (!this.canStart()) return;
-    if (this.countdownActive) return;
-
-    this.broadcast("countdown", { seconds: this.startCountdownMs / 1_000 });
-    this.countdownActive = true;
-    this.countdownTimer = this.clock.setTimeout(() => {
-      this.countdownActive = false;
-      if (
-        this.state.phase !== LIFECYCLE.WAITING &&
-        this.state.phase !== LIFECYCLE.READY
-      ) {
-        return;
-      }
-      if (!this.startMatch()) return;
-      this.beginMatch();
-      this.broadcast("gameStarted", {});
-    }, this.startCountdownMs);
-  }
-
   /** Crée le match à partir des joueurs assis et lance la gravité. */
-  private beginMatch() {
+  protected override onBeforeStart() {
     const seated = [...this.state.players.values()].sort(
       (a, b) => a.seat - b.seat,
     );
@@ -129,6 +94,12 @@ export class TetrisRoom extends BaseGameRoom<TetrisState> {
 
     this.loop?.clear();
     this.loop = this.clock.setInterval(() => this.advance(), GRAVITY_STEP_MS);
+  }
+
+  protected override placeOf(player: LobbyPlayerLike): number {
+    return this.forfeits.has(player.userId)
+      ? 0
+      : (player as TetrisPlayer).place;
   }
 
   private advance() {
@@ -223,7 +194,9 @@ export class TetrisRoom extends BaseGameRoom<TetrisState> {
       this.state.phase === LIFECYCLE.PLAYING
     ) {
       const leaver = this.playerBySession(client.sessionId);
-      if (leaver) {
+      if (leaver && !this.placeOf(leaver)) {
+        leaver.connected = false;
+        this.forfeits.add(leaver.userId);
         this.match.forfeit(leaver.userId);
         this.flush();
       }
@@ -233,7 +206,6 @@ export class TetrisRoom extends BaseGameRoom<TetrisState> {
 
   public override async onDispose() {
     this.loop?.clear();
-    this.countdownTimer?.clear();
     this.match = undefined;
     await super.onDispose();
   }
