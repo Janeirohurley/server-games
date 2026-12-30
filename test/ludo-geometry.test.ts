@@ -20,7 +20,7 @@ import { resolveCaptures } from "../src/games/ludo/ludo-rules.js";
  * Géométrie par taille de table.
  *
  * Le créateur choisit la taille : la piste doit donc se construire pour
- * N = 2..6. Ces tests verrouillent les invariants que le client doit
+ * N = 2..8. Ces tests verrouillent les invariants que le client doit
  * retrouver, et surtout l'exactitude du plateau 4 joueurs — celui qui a
  * été livré. Toute modification de la répartition des départs à N=4 est
  * une régression, pas un détail.
@@ -31,6 +31,8 @@ const SIZES = [
   3,
   4,
   5,
+  6,
+  7,
   MAX_PLAYER_COUNT,
 ] as const;
 
@@ -46,7 +48,7 @@ describe("Ludo — construction de la piste", () => {
   it("refuse une taille hors du plateau au lieu de la tronquer", () => {
     // Tronquer masquerait le bug appelant derrière une table « presque
     // correcte » : mieux vaut une room qui ne démarre pas.
-    for (const bad of [0, 1, 7, 12, 2.5, Number.NaN]) {
+    for (const bad of [0, 1, 9, 12, 2.5, Number.NaN]) {
       assert.throws(
         () => createTrack(bad),
         `createTrack(${bad}) aurait dû lever`,
