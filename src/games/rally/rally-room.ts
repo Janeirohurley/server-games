@@ -15,8 +15,10 @@ import {
 import { FIXED_STEP_SECONDS, RallyMatch } from "./engine/index.js";
 import type { RallyEvent, Side } from "./engine/index.js";
 
-/** How often the simulation advances, in milliseconds. */
-const STEP_MS = 1000 / 120;
+/** One step of the simulation, in milliseconds. */
+const STEP_MS = FIXED_STEP_SECONDS * 1000;
+/** After a stall, the match catches up at most this much. */
+const MAX_BEHIND_MS = 250;
 /** How often the world is published to the clients. */
 const PATCH_MS = 1000 / 30;
 
@@ -52,6 +54,9 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
 
   private match?: RallyMatch;
   private loop?: Delayed;
+  /** Room time already looked at, and what is still to be played of it. */
+  private seenMs = 0;
+  private behindMs = 0;
   /** side → userId, resolved once the match starts. */
   private sides = new Map<Side, string>();
 
@@ -93,6 +98,8 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
     this.publish();
 
     this.loop?.clear();
+    this.seenMs = this.clock.elapsedTime;
+    this.behindMs = 0;
     this.loop = this.clock.setInterval(() => this.advance(), STEP_MS);
 
     // Publish a little less often than we simulate; clients smooth the gap.
@@ -121,9 +128,17 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
     }
   }
 
+  /** The room clock ticks slower than the simulation: play every step due. */
   private advance() {
-    if (!this.match || this.state.phase !== "playing") return;
-    this.match.step(FIXED_STEP_SECONDS);
+    const now = this.clock.elapsedTime;
+    this.behindMs += Math.min(now - this.seenMs, MAX_BEHIND_MS);
+    this.seenMs = now;
+
+    // The step that ends the match stops here, and its score is still published.
+    while (this.behindMs >= STEP_MS && this.state.phase === "playing") {
+      this.match?.step(FIXED_STEP_SECONDS);
+      this.behindMs -= STEP_MS;
+    }
     this.publish();
   }
 

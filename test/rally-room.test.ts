@@ -128,6 +128,21 @@ describe("RallyRoom", () => {
     assert.notStrictEqual(room.state.ballZ, z, "the ball must be moving");
   });
 
+  it("plays at the speed of the clock on the wall", async () => {
+    const { room, alice } = await seatTwo();
+    alice.send("startGame", {});
+    await tick();
+
+    const { match } = room as unknown as { match: { now: number } };
+    const played = match.now;
+    const started = performance.now();
+    await wait(1_000);
+
+    const speed =
+      (match.now - played) / ((performance.now() - started) / 1000);
+    assert.ok(speed > 0.85 && speed < 1.15, `expected about 1, got ${speed}`);
+  });
+
   it("keeps two rooms independent", async () => {
     const a = (await colyseus.createRoom("rally", { targetPlayers: 2 })) as RallyRoom;
     const b = (await colyseus.createRoom("rally", { targetPlayers: 2 })) as RallyRoom;
