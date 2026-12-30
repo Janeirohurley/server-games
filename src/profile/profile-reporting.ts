@@ -25,6 +25,8 @@ export interface ParticipantReport {
     seat: number;
     /** Server-measured match duration, in seconds. */
     durationSeconds: number;
+    /** Gone before the end: the match does not count for a referral. */
+    leftEarly: boolean;
 }
 
 export interface MatchReport {
@@ -56,7 +58,7 @@ export function platformBaseUrl(): string {
     );
 }
 
-/** What a player received from the pot of a staked match. */
+/** What a player received from the pot of a paid match. */
 export interface StakePayout {
     userId: string;
     amountMinor: number;
@@ -64,12 +66,11 @@ export interface StakePayout {
 
 /**
  * Report a finished match. Resolves when the platform acknowledged (or
- * after the last attempt failed); never rejects, never throws. Gives what
- * the platform paid, nothing without a stake.
+ * after the last attempt failed); never rejects, never throws.
  */
 export async function reportMatchFinished(
     report: MatchReport,
-): Promise<StakePayout[]> {
+): Promise<void> {
     const body = JSON.stringify({
         gameId: report.gameId,
         roomId: report.roomId,
@@ -81,7 +82,7 @@ export async function reportMatchFinished(
         signature = await sign(body);
     } catch (error) {
         console.error("[profile] not reporting match:", error);
-        return [];
+        return;
     }
 
     const url = `${platformBaseUrl()}/api/profile/match-results`;
@@ -99,19 +100,14 @@ export async function reportMatchFinished(
             });
 
             // Recorded (or a benign duplicate).
-            if (response.ok) {
-                const { payouts } = (await response.json().catch(() => ({}))) as {
-                    payouts?: StakePayout[];
-                };
-                return payouts ?? [];
-            }
+            if (response.ok) return;
 
             // 4xx (other than 429) will never get better by retrying.
             if (response.status >= 400 && response.status < 500 && response.status !== 429) {
                 console.error(
                     `[profile] ingestion rejected the report (HTTP ${response.status})`,
                 );
-                return [];
+                return;
             }
 
             console.warn(
@@ -128,5 +124,5 @@ export async function reportMatchFinished(
             await new Promise((resolve) => setTimeout(resolve, attempt * 1_000));
         }
     }
-    return [];
+    return;
 }

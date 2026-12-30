@@ -23,8 +23,8 @@ import type { RealtimeIdentity } from "../auth/verify-token.js";
 import type { GameDefinition } from "../games/registry.js";
 import { RoomChat, type RoomChatRequest } from "./room-chat.js";
 import { roomSnapshotStore, SNAPSHOT_TTL_MS } from "./room-snapshot-store.js";
-import { readStake, termsOf } from "../stakes/stake.js";
-import { fundSeats, refundStakes } from "../stakes/stake-client.js";
+import { termsOf } from "../stakes/stake.js";
+import { PaidTable, readPaidEntry, type VoidReason } from "../paid/paid-table.js";
 import {
   reportMatchFinished,
   type ParticipantReport,
@@ -94,8 +94,6 @@ export type DepartureKind =
 export interface LobbySettingsInput {
   targetPlayers?: number;
   turnDurationMs?: number;
-  /** `{ amount, split }`, see stakes/stake.ts. */
-  stake?: unknown;
 }
 
 /**
@@ -172,12 +170,30 @@ export abstract class BaseGameRoom<
   /** Set between the host's start request and the actual flip to PLAYING. */
   private countdownTimer?: Delayed;
   private started = false;
-  /** Between the end of the countdown and the start: the stakes are paid. */
+  /** Between the end of the countdown and the start: the site is asked. */
   private funding = false;
-  /** Stakes are held by the platform: they must be paid out or given back. */
-  private unsettled = false;
+  /** Set when every seat pays its entry on sitting down (see src/paid). */
+  private paid?: PaidTable;
+  /** Entries still in the pot of a paid match, after the start. */
+  private paidRunning = false;
+  /** The room is being shut down: whatever ends now is not a result. */
+  private interrupted = false;
+  /** The session a paid player last lost, whose grace alone counts. */
+  private readonly lostSessions = new Map<string, string>();
+  /** Someone quit on purpose: the match counts even if the others vanish. */
+  private someoneQuit = false;
+  /** A lost connection is ending the match right now. */
+  private endedByLoss = false;
+  /** Won because the others were lost, while the winner is offline too. */
+  private awaitedWinner?: { userId: string; settle: () => void };
   private disposed = false;
   private closed = false;
+  /** When the table really opened: Colyseus counts again after a restart. */
+  private openedAt = Date.now();
+  /** Country of each seated player with a public one, never sent to the room. */
+  private countries: Record<string, string> = {};
+  /** Until when a lost seat is kept; 0 once its player left with a result. */
+  private readonly away: Record<string, number> = {};
   private closing = false;
   private closedRetentionExpired = false;
   /**
@@ -208,19 +224,19 @@ export abstract class BaseGameRoom<
   public onCreate(
     options: {
       targetPlayers?: number;
-      creatorUserId?: string;
       /** How many platform bots the host asked to seat (0 = none). */
       bots?: number;
       reconnectionGrace?: number;
-      restoreRoomId?: string;
       restoreState?: unknown;
+      /** `{ amount, split, unit }`: each player pays when they sit down. */
+      entry?: unknown;
     } = {},
   ) {
     const def = this.game;
 
-    if (options.restoreRoomId) {
-      this.roomId = options.restoreRoomId;
-    }
+    // Anyone may create a table with any options: only a snapshot this process
+    // is restoring itself is believed, never one that came from a player.
+    const restored = roomSnapshotStore.restoring(options.restoreState);
 
     /*
      * Validate the requested table size against the game's own list of
@@ -244,11 +260,21 @@ export abstract class BaseGameRoom<
     this.state.minPlayers = def.minPlayers;
     this.state.phase = LIFECYCLE.WAITING;
 
-    this.restoreLobbyState(options.restoreState);
+    if (options.entry !== undefined) {
+      this.preparePaidTable(options.entry, Number(options.bots) || 0);
+    }
+
+    if (restored) {
+      this.restoreLobbyState(restored.state);
+      const { openedAt, countries, creatorUserId } = restored.options;
+      this.openedAt = Math.min(readNumber(openedAt, this.openedAt), this.openedAt);
+      this.countries = { ...countries };
+      if (creatorUserId) this.state.hostUserId = creatorUserId;
+    }
     this.closed = this.state.phase === LIFECYCLE.CLOSED;
     if (this.closed || this.closing) {
       this.autoDispose = false;
-    } else if (options.restoreState) {
+    } else if (restored) {
       // A lobby revived from a durable snapshot has no live client yet, so
       // Colyseus' seat-reservation timer would auto-dispose it ~15 s after
       // boot — killing every invite link minted before the restart even
@@ -277,20 +303,13 @@ export abstract class BaseGameRoom<
      */
     this.maxClients = def.maxPlayers + MAX_SPECTATORS;
 
-    // The creator is registered as admin up-front; their seat is seated
-    // when their connection arrives (creator joins with mode "play" and
-    // is auto-approved as the first player).
-    if (options.creatorUserId) {
-      this.state.hostUserId = options.creatorUserId;
-    }
-
     /*
      * Seat the bots the host asked for. A restored room already carries
      * its bot seats in the restored player map, so only a fresh room
      * claims from the platform pool. One seat is always left for the
      * human creator: a bot-only table has no one to start it.
      */
-    if (!options.restoreState) {
+    if (!restored) {
       const requestedBots = Math.trunc(Number(options.bots) || 0);
       const maxBots = Math.max(
         0,
@@ -312,7 +331,8 @@ export abstract class BaseGameRoom<
      * governs how fast a real reconnection happens.
      */
     const grace = Math.trunc(Number(options.reconnectionGrace) || 0);
-    if (grace >= 2 && grace <= 120) {
+    // In a paid match the time to come back is the site's, never a player's.
+    if (grace >= 2 && grace <= 120 && !this.paid) {
       this.reconnectionGraceSeconds = grace;
     }
 
@@ -458,6 +478,7 @@ export abstract class BaseGameRoom<
       humansSeated === 0 &&
       (!this.state.hostUserId || identity.userId === this.state.hostUserId);
     if (isCreatorArrival) {
+      if (this.paid) await this.openPaidTable(this.paid, identity.userId, client);
       this.seatPlayer(identity, client.sessionId);
       this.sendChatSnapshot(client);
       void this.maybeAttachBrain(identity.userId);
@@ -466,14 +487,15 @@ export abstract class BaseGameRoom<
 
     const acceptedRequest = this.latestJoinRequestResult(identity.userId, "accepted");
     if (acceptedRequest && this.seatsOpen()) {
-      if (!(await this.payForSeat(identity.userId))) {
+      const refused = await this.payForSeat(identity.userId, client.sessionId);
+      if (refused) {
         this.clearJoinRequestResults(identity.userId, "accepted");
         this.addSpectator(identity, client.sessionId);
         this.sendChatSnapshot(client);
         client.send("joinRequestRejected", {
           userId: identity.userId,
           requestId: acceptedRequest.requestId,
-          reason: "no-tokens",
+          reason: refused,
         });
         return;
       }
@@ -542,6 +564,10 @@ export abstract class BaseGameRoom<
     const identity = this.identities.get(client.sessionId);
     if (!identity) return;
     this.markSessionDown(client.sessionId, identity.userId, "dropped");
+    if (this.state.players.get(identity.userId)?.sessionId === "") {
+      this.away[identity.userId] = Date.now() + this.reconnectionGraceSeconds * 1_000;
+      this.refreshMetadata(false);
+    }
     // `allowReconnection` returns a promise whose REJECTION is the normal
     // outcome: it rejects with "expired" when the grace window elapses, and
     // immediately with "not joined" when the socket died before the join
@@ -790,12 +816,9 @@ export abstract class BaseGameRoom<
    */
   public async onDispose() {
     this.disposed = true;
-    // Everyone went away mid-match: those already ranked keep their result,
-    // otherwise the stakes go back.
-    if (this.unsettled) {
-      await (this.state.winnerUserId
-        ? this.reportMatchOutcome()
-        : this.giveStakesBack());
+    if (this.paid?.opened && !this.closed && (!this.started || this.paidRunning)) {
+      this.paidRunning = false;
+      await this.paid.giveBack(this.started ? "outage" : "closed");
     }
     await this.releaseBotLeases();
     this.countdownTimer?.clear();
@@ -819,6 +842,11 @@ export abstract class BaseGameRoom<
     if (!this.canStart()) return;
     // A start is already scheduled, or being paid.
     if (this.countdownTimer || this.funding) return;
+    // One player more than there are paid places, always.
+    if (this.paid && this.state.players.size <= this.state.stake.split.length) {
+      this.broadcast("startRefused", { reason: "split", userId: "", name: "" });
+      return;
+    }
 
     this.broadcast("countdown", { seconds: this.startCountdownMs / 1_000 });
     this.countdownTimer = this.clock.setTimeout(() => {
@@ -833,100 +861,140 @@ export abstract class BaseGameRoom<
       this.broadcast("countdownCancelled", {});
       return;
     }
-    if (this.state.stake.amount > 0 && !(await this.collectStakes())) return;
+    if (this.paid && !(await this.startPaidMatch(this.paid))) return;
     this.onBeforeStart();
     this.startMatch();
     this.broadcast("gameStarted", {});
   }
 
-  /**
-   * Everyone pays at the very start, all or nobody: a table that waits, or
-   * empties, never holds anyone's tokens.
-   */
-  private async collectStakes(): Promise<boolean> {
-    const { stake, players } = this.state;
+  /** Checked by the site when the creator arrives; no computer plays here. */
+  private preparePaidTable(value: unknown, bots: number) {
+    const entry = readPaidEntry(value);
+    if (!entry) throw new ServerError(4_020, "price");
+    if (bots > 0) throw new ServerError(4_020, "bots");
+    this.paid = new PaidTable(this.roomId, this.game.id, entry, () =>
+      this.closeTable(this.started ? "outage" : "closed"),
+    );
+    const { stake } = this.state;
+    stake.amount = entry.amount;
+    stake.split.clear();
+    stake.split.push(...entry.split);
+    stake.unit = entry.unit;
+
+    // Lost for good is like leaving, in every game.
+    const leave = this.onLeave.bind(this);
+    this.onLeave = (client: Client, code?: number) => {
+      const lost = code !== CloseCode.CONSENTED && this.isLostForGood(client);
+      const { phase, winnerUserId } = this.state;
+      if (phase === LIFECYCLE.PLAYING && code === CloseCode.CONSENTED) {
+        this.someoneQuit ||= Boolean(this.playerBySession(client.sessionId));
+      }
+      this.endedByLoss = lost && !winnerUserId;
+      try {
+        return leave(client, lost ? CloseCode.CONSENTED : code);
+      } finally {
+        this.endedByLoss = false;
+      }
+    };
+  }
+
+  /** Their time to come back is over: the seat is theirs one last time. */
+  private isLostForGood(client: Client): boolean {
+    const userId = this.identities.get(client.sessionId)?.userId ?? "";
+    const player = this.state.players.get(userId);
+    if (
+      this.interrupted ||
+      !player ||
+      (this.state.phase === LIFECYCLE.FINISHED && !this.awaitedWinner) ||
+      player.connected ||
+      this.lostSessions.get(userId) !== client.sessionId
+    ) {
+      return false;
+    }
+    if (this.awaitedWinner?.userId === userId) {
+      this.awaitedWinner = undefined;
+      void this.givePaidBack("abandoned");
+      return false;
+    }
+    player.sessionId = client.sessionId;
+    return true;
+  }
+
+  private async openPaidTable(paid: PaidTable, userId: string, client: Client) {
+    const terms = paid.opened
+      ? "started"
+      : await paid.open(userId, this.state.targetPlayers);
+    if (typeof terms === "string") {
+      this.liveSessions.delete(client.sessionId);
+      throw new ServerError(4_020, terms);
+    }
+    if (!this.liveSessions.has(client.sessionId)) {
+      // Gone while the site was answering: no table, no entry.
+      await this.closeTable("closed");
+      throw new ServerError(4_012, "Room is closed");
+    }
+    const { stake } = this.state;
+    stake.rakeBps = terms.rakeBps;
+    stake.returnSeconds = terms.returnSeconds;
+    stake.pot = stake.amount;
+    this.reconnectionGraceSeconds = terms.returnSeconds;
+  }
+
+  /** No point moves here: from now on, leaving loses the entry. */
+  private async startPaidMatch(paid: PaidTable): Promise<boolean> {
+    const { players } = this.state;
     const userIds = [...players.values()].map(({ userId }) => userId);
     this.funding = true;
     try {
-      const paid = await fundSeats({
-        roomId: this.roomId,
-        gameId: this.game.id,
-        stake: stake.amount,
-        split: [...stake.split],
-        userIds,
-      });
-      if (paid.ok === false) {
-        const userId = "userId" in paid ? paid.userId : "";
-        this.broadcast("startRefused", {
-          reason: paid.reason,
-          userId,
-          name: players.get(userId)?.name ?? "",
-        });
-        // No answer does not mean nothing was taken.
-        if (paid.reason === "unavailable") await refundStakes(this.roomId);
-        return false;
-      }
+      const refused = await paid.start();
       const unchanged =
         !this.disposed &&
-        this.canStart() &&
+        !this.closed &&
         players.size === userIds.length &&
         userIds.every((userId) => players.get(userId));
-      if (!unchanged) {
-        this.broadcast("countdownCancelled", {});
-        await refundStakes(this.roomId);
-        return false;
+      if (!refused && unchanged) {
+        this.paidRunning = true;
+        this.state.stake.pot = this.state.stake.amount * userIds.length;
+        return true;
       }
-      this.unsettled = true;
-      stake.pot = stake.amount * userIds.length;
-      return true;
+      // Someone left just before the site heard of the start: still waiting.
+      if (refused && refused !== "unavailable") {
+        this.broadcast("countdownCancelled", {});
+      } else if (!this.disposed) {
+        // Started for the site and not here, or nobody knows: never play on a
+        // doubt, everyone gets their entry back.
+        this.closeTable(refused ? "outage" : "closed");
+      }
+      return false;
     } finally {
       this.funding = false;
     }
   }
 
-  /** A newcomer taking over a seat pays like the others did. */
-  private async payForSeat(userId: string): Promise<boolean> {
-    const { stake } = this.state;
-    if (!this.started || stake.amount === 0) return true;
-    const paid = await fundSeats({
-      roomId: this.roomId,
-      gameId: this.game.id,
-      stake: stake.amount,
-      split: [...stake.split],
-      userIds: [userId],
-    });
-    if (paid.ok === true && this.seatsOpen()) {
-      stake.pot += stake.amount;
-      return true;
-    }
-    // The match ended meanwhile, or the platform did not answer.
-    if (paid.ok === true || paid.reason === "unavailable") {
-      await refundStakes(this.roomId, userId);
-    }
-    return false;
+  private givePaidBack(reason: VoidReason): Promise<void> {
+    this.paidRunning = false;
+    this.state.stake.refunded = reason;
+    return this.paid!.giveBack(reason);
   }
 
-  /**
-   * The stake no longer moves once anyone else sits or has asked to: they
-   * said yes to that one. The computer does not stake.
-   */
-  private stakeOpen(): boolean {
-    return (
-      !this.countdownTimer &&
-      !this.funding &&
-      this.botsRequested === 0 &&
-      this.state.players.size <= 1 &&
-      this.state.pendingPlayerRequests.size === 0 &&
-      this.joinRequestRegistrations.size === 0 &&
-      this.acceptedSeatReservations() === 0
-    );
+  /** Before the start, the pot is what the seated players have paid. */
+  private refreshPaidPot() {
+    if (this.paid && !this.started) {
+      this.state.stake.pot = this.state.stake.amount * this.paid.seatIds().length;
+    }
   }
 
-  private setStake({ amount, split }: { amount: number; split: number[] }) {
-    const { stake } = this.state;
-    stake.amount = amount;
-    stake.split.clear();
-    stake.split.push(...split);
+  /** A newcomer pays when they sit. Empty when they may, else why not. */
+  private async payForSeat(userId: string, sessionId: string): Promise<string> {
+    if (!this.paid) return "";
+    const refused = await this.paid.enter(userId, this.state.hostUserId);
+    if (refused) return refused;
+    // Everything may have changed while the site was answering.
+    if (this.seatsOpen() && !this.funding && this.liveSessions.has(sessionId)) {
+      return "";
+    }
+    this.paid.leave(userId);
+    return "room-unavailable";
   }
 
   /** Deliberate leave via UI. The client has double-confirmed already. */
@@ -952,7 +1020,8 @@ export abstract class BaseGameRoom<
       return;
     }
 
-    if (message?.targetPlayers !== undefined) {
+    // A paid table keeps its size: it says what there is to win.
+    if (message?.targetPlayers !== undefined && !this.paid) {
       const requested = Math.trunc(Number(message.targetPlayers));
       const allowed = this.game.allowedPlayerCounts;
       const valid =
@@ -960,19 +1029,7 @@ export abstract class BaseGameRoom<
         requested <= this.state.maxPlayers &&
         requested >= this.state.players.size && // never shrink below seated
         (!allowed || allowed.includes(requested));
-      const { stake } = this.state;
-      // Fewer players than shares: the first takes everything again, unless
-      // others already said yes to those shares.
-      const tooManyShares = stake.split.length > requested;
-      if (valid && !(tooManyShares && !this.stakeOpen())) {
-        this.state.targetPlayers = requested;
-        if (tooManyShares) this.setStake({ amount: stake.amount, split: [100] });
-      }
-    }
-
-    if (message?.stake !== undefined && this.stakeOpen()) {
-      const next = readStake(message.stake, this.state.targetPlayers);
-      if (next) this.setStake(next);
+      if (valid) this.state.targetPlayers = requested;
     }
 
     // Game-specific knobs (Ludo's turn budget, future rule toggles).
@@ -1106,17 +1163,25 @@ export abstract class BaseGameRoom<
       name: request.name,
     };
     const requesterSession = this.sessionIdOfUser(userId);
-    if (requesterSession && !(await this.payForSeat(userId))) {
+    const refused = requesterSession
+      ? await this.payForSeat(userId, requesterSession)
+      : "";
+    if (refused) {
       if (!this.state.pendingPlayerRequests.get(userId)) return;
       this.state.pendingPlayerRequests.delete(userId);
-      this.recordJoinRequestResult(request, "rejected", "no-tokens");
+      this.recordJoinRequestResult(request, "rejected", refused);
       this.broadcast("joinRequestRejected", {
         userId,
         requestId: request.requestId,
         name: request.name,
-        reason: "no-tokens",
+        reason: refused,
       });
       this.refreshMetadata();
+      return;
+    }
+    // They changed their mind while the site was taking their entry.
+    if (this.paid && !this.state.pendingPlayerRequests.get(userId)) {
+      this.paid.leave(userId);
       return;
     }
     if (!(await this.persistJoinRequestTransition(request, "accepted", "approved"))) {
@@ -1194,6 +1259,16 @@ export abstract class BaseGameRoom<
 
   private async applyCloseRoom(client: Client) {
     if (!this.isAdmin(client.sessionId)) return;
+    // Nobody stops a paid match under the others: closing it is leaving it.
+    if (this.paid && (this.started || this.funding)) {
+      if (this.state.phase === LIFECYCLE.PLAYING) client.leave(CloseCode.CONSENTED);
+      return;
+    }
+    await this.closeTable("closed", client);
+  }
+
+  /** By its host, or by the site when the entries of a paid table are gone. */
+  private async closeTable(reason: VoidReason, client?: Client) {
     if (this.closed || this.closing) return;
 
     this.closing = true;
@@ -1223,7 +1298,7 @@ export abstract class BaseGameRoom<
       pendingPlayerRequests: pending,
       joinRequestResults: results,
     }))) {
-      this.sendJoinRequestDecisionFailure(client);
+      if (client) this.sendJoinRequestDecisionFailure(client);
       this.closing = false;
       return;
     }
@@ -1231,9 +1306,8 @@ export abstract class BaseGameRoom<
     this.closed = true;
     this.closing = false;
     this.autoDispose = false;
-    this.settleMatchOnClose();
-    // No result came out of it.
-    if (this.unsettled) void this.giveStakesBack();
+    if (this.paid) void this.givePaidBack(reason);
+    else this.settleMatchOnClose();
     this.state.phase = LIFECYCLE.CLOSED;
     // A closed room must not hold bot leases for its whole retention
     // window; free the pool now (best-effort — the platform's stale
@@ -1262,17 +1336,12 @@ export abstract class BaseGameRoom<
     if (!winnerUserId && !others.some((player) => player.connected)) return;
 
     if (!this.placeOf(host)) {
-      this.leavers.push(this.participantReport(host, "loss"));
+      this.leavers.push(this.participantReport(host, "loss", true));
     }
     if (!winnerUserId && others.length === 1) {
       this.state.winnerUserId = others[0].userId;
     }
     void this.reportMatchOutcome();
-  }
-
-  private giveStakesBack(): Promise<void> {
-    this.unsettled = false;
-    return refundStakes(this.roomId);
   }
 
   /** Participant record by session id (players or spectators). */
@@ -1422,6 +1491,7 @@ export abstract class BaseGameRoom<
   private participantReport(
     player: LobbyPlayerLike,
     outcome: ParticipantReport["outcome"],
+    leftEarly: boolean,
   ): ParticipantReport {
     return {
       userId: player.userId,
@@ -1430,6 +1500,7 @@ export abstract class BaseGameRoom<
       durationSeconds: this.matchStartedAt
         ? Math.max(0, Math.round((Date.now() - this.matchStartedAt) / 1_000))
         : 0,
+      leftEarly,
     };
   }
 
@@ -1445,6 +1516,8 @@ export abstract class BaseGameRoom<
   protected finishMatch() {
     // A turn clock may still run out after the host closed the table.
     if (this.closed) return;
+    // Shutting down is nobody's defeat: the entries go back.
+    if (this.paid && this.interrupted) return;
     this.state.phase = LIFECYCLE.FINISHED;
     this.refreshMetadata();
     void this.reportMatchOutcome();
@@ -1465,7 +1538,7 @@ export abstract class BaseGameRoom<
    * gamer profile and earns the same stats, rating and XP a human seat
    * does. Reporting failures never propagate.
    *
-   * The places share the stakes. Those still competing at the end are even,
+   * Those still competing at the end are even,
    * right after the last one ranked; the absent ones get no place.
    */
   private async reportMatchOutcome(): Promise<void> {
@@ -1475,8 +1548,7 @@ export abstract class BaseGameRoom<
       1 +
       [...this.state.players.values()].filter((player) => this.placeOf(player))
         .length;
-    const staked = this.unsettled;
-    this.unsettled = false;
+    if (this.paid) return this.reportPaidOutcome(this.paid);
 
     for (const player of this.state.players.values()) {
       // Guests can never hold a seat, but a defensive skip keeps a
@@ -1494,12 +1566,14 @@ export abstract class BaseGameRoom<
 
       const place =
         this.placeOf(player) || (player.connected ? nextPlace : undefined);
-      participants.push({ ...this.participantReport(player, outcome), place });
+      // Absent at the end, with no result of their own.
+      const leftEarly = place === undefined;
+      participants.push({ ...this.participantReport(player, outcome, leftEarly), place });
     }
 
     if (participants.length === 0) return;
 
-    const payouts = await reportMatchFinished({
+    await reportMatchFinished({
       gameId: this.game.id,
       roomId: this.roomId,
       participants,
@@ -1507,12 +1581,64 @@ export abstract class BaseGameRoom<
       // reportMatchFinished already swallows errors; belt and braces —
       // a reporting bug must never take the room down.
       console.error("[profile] match report crashed:", error);
-      return [] as StakePayout[];
     });
-    if (!staked || this.disposed) return;
-    for (const { userId, amountMinor } of payouts) {
-      this.state.stake.payouts.set(userId, amountMinor);
+  }
+
+  /**
+   * The result of a paid match. Whoever has not left is still in it, even if
+   * their connection is down at that moment: the time to come back is theirs.
+   */
+  private async reportPaidOutcome(paid: PaidTable): Promise<void> {
+    if (!this.paidRunning) return;
+    const { winnerUserId, players, stake } = this.state;
+    const winner = players.get(winnerUserId);
+    if (this.endedByLoss && !this.someoneQuit && winner && !winner.connected) {
+      // Everybody is offline: only someone who comes back can have won.
+      this.awaitedWinner ??= {
+        userId: winnerUserId,
+        settle: () => void this.reportPaidOutcome(paid),
+      };
+      return;
     }
+    this.paidRunning = false;
+
+    const ranked = [...players.values()].filter((player) => this.placeOf(player));
+    // Some games end BEFORE the seat is freed: the one leaving right now still
+    // has their session, but no connection.
+    const leaving = ({ connected, sessionId }: LobbyPlayerLike) =>
+      !connected && sessionId !== "";
+    await paid.settle(
+      {
+        gameId: this.game.id,
+        roomId: this.roomId,
+        participants: [
+          ...this.leavers,
+          ...[...players.values()].map((player) => ({
+            ...this.participantReport(
+              player,
+              !winnerUserId ? "draw" : player.userId === winnerUserId ? "win" : "loss",
+              leaving(player),
+            ),
+            place:
+              this.placeOf(player) ||
+              (leaving(player) ? undefined : ranked.length + 1),
+          })),
+        ],
+      },
+      (payouts) => {
+        if (this.disposed) return;
+        for (const { userId, amountMinor } of payouts) {
+          stake.payouts.set(userId, amountMinor);
+        }
+        if (!winnerUserId) stake.refunded = "draw";
+      },
+    );
+  }
+
+  /** The room goes away under a running match: that is an outage. */
+  public override disconnect(closeCode?: number) {
+    this.interrupted = true;
+    return super.disconnect(closeCode);
   }
 
   /**
@@ -1529,7 +1655,7 @@ export abstract class BaseGameRoom<
     if (this.closed || this.closing) return false;
     return (
       !this.started ||
-      (this.takesReplacements && this.state.phase === LIFECYCLE.PLAYING)
+      (this.takesReplacements && !this.paid && this.state.phase === LIFECYCLE.PLAYING)
     );
   }
 
@@ -1814,11 +1940,15 @@ export abstract class BaseGameRoom<
     // userId. The profile is never stored in the room state.
     player.name = identity.gamerTag ?? identity.name;
     player.avatarUrl = identity.avatarUrl ?? null;
+    if (identity.country) this.countries[identity.userId] = identity.country;
+    else delete this.countries[identity.userId];
+    delete this.away[identity.userId];
     player.sessionId = sessionId;
     player.seat = seat;
     player.connected = true;
     if (this.started) this.onSeatTakenOver(player);
     this.state.players.set(identity.userId, player);
+    this.refreshPaidPot();
 
     // The admin keeps admin rights regardless of seat order; hostUserId
     // is only defaulted here for the very first seat (creator).
@@ -1833,6 +1963,15 @@ export abstract class BaseGameRoom<
   private reclaimPlayerSeat(player: LobbyPlayerLike, sessionId: string) {
     player.sessionId = sessionId;
     player.connected = true;
+    if (player.userId in this.away) {
+      delete this.away[player.userId];
+      this.refreshMetadata(false);
+    }
+    if (this.awaitedWinner?.userId === player.userId) {
+      const { settle } = this.awaitedWinner;
+      this.awaitedWinner = undefined;
+      settle();
+    }
   }
 
   /** Register a spectator. */
@@ -1915,7 +2054,8 @@ export abstract class BaseGameRoom<
    * bots are seated up front through `claimBots`.
    */
   protected async maybeAttachBrain(userId: string): Promise<void> {
-    if (this.hasBrain(userId)) return;
+    // Nobody plays for anybody in a paid match.
+    if (this.paid || this.hasBrain(userId)) return;
     const brain = await resolveBrain({
       gameId: this.state.gameId,
       userId,
@@ -2047,10 +2187,13 @@ export abstract class BaseGameRoom<
           // takes over a seat with nothing left to play.
           player.connected = false;
           player.sessionId = "";
+          this.away[userId] = 0;
         } else {
-          if (playing) this.leavers.push(this.participantReport(player, "loss"));
+          if (playing) this.leavers.push(this.participantReport(player, "loss", true));
           this.state.players.delete(userId);
           this.clearJoinRequestResults(userId, "accepted");
+          if (this.state.phase !== LIFECYCLE.FINISHED) this.paid?.leave(userId);
+          this.refreshPaidPot();
         }
         this.broadcast("playerLeft", { userId, name });
 
@@ -2068,6 +2211,12 @@ export abstract class BaseGameRoom<
           if (nextAdmin) {
             this.broadcast("hostTransferred", { userId: nextAdmin.userId });
           }
+        }
+
+        if (this.paid?.opened && !this.started && this.state.players.size === 0) {
+          // Nobody could pay their way back in as its host.
+          void this.closeTable("closed");
+          return;
         }
 
         this.refreshReadiness();
@@ -2130,14 +2279,16 @@ export abstract class BaseGameRoom<
       if (player && player.sessionId === sessionId) {
         player.connected = false;
         player.sessionId = "";
+        this.lostSessions.set(userId, sessionId);
         if (this.state.phase === LIFECYCLE.PLAYING) {
           // A live match keeps the seat: the outcome (forfeit, resume)
           // depends on it. Only the match's own rules may end it.
           this.broadcast("playerDisconnected", { userId, name: player.name });
         } else {
           // Lobby: release the seat when the grace expires — unless the
-          // player made it back in the meantime (reaped record check).
-          this.schedulePhantomReap(userId);
+          // player made it back in the meantime (reaped record check). A
+          // paid seat is given up by the final leave, which knows its time.
+          if (!this.paid) this.schedulePhantomReap(userId);
         }
         return;
       }
@@ -2219,6 +2370,11 @@ export abstract class BaseGameRoom<
       gameId: this.state.gameId,
       gameName: this.state.gameName,
       hostName: this.state.players.get(this.state.hostUserId)?.name ?? "",
+      hostAvatar: this.state.players.get(this.state.hostUserId)?.avatarUrl ?? "",
+      hostCountry: this.countries[this.state.hostUserId] ?? "",
+      openedAt: this.openedAt,
+      startedAt: this.state.startedAt,
+      away: { ...this.away },
       targetPlayers: this.state.targetPlayers,
       players: this.state.players.size,
       maxPlayers: this.state.maxPlayers,
@@ -2226,6 +2382,9 @@ export abstract class BaseGameRoom<
       phase: this.state.phase,
       stake: this.state.stake.amount,
       split: [...this.state.stake.split],
+      unit: this.state.stake.unit,
+      rakeBps: this.state.stake.rakeBps,
+      opening: Boolean(this.paid && !this.paid.opened),
       // Bots are excluded from presence: a bot is not a person to show
       // "En ligne", and the platform has no profile surface for it.
       playerIds: [...this.state.players.values()]
@@ -2240,6 +2399,8 @@ export abstract class BaseGameRoom<
   private persistLobbySnapshot(
     stateOverride?: Record<string, unknown>,
   ): Promise<boolean> {
+    // A paid table never outlives this process: its entries go back instead.
+    if (this.paid) return Promise.resolve(true);
     // A table with no seated human cannot be started, and with no pending
     // request there is nothing left to recover either. Persisting it would
     // restore an unstartable ghost on the next boot, and since that room
@@ -2265,6 +2426,8 @@ export abstract class BaseGameRoom<
           targetPlayers: this.state.targetPlayers,
           creatorUserId: this.state.hostUserId,
           reconnectionGrace: this.reconnectionGraceSeconds,
+          openedAt: this.openedAt,
+          countries: this.countries,
         },
         state:
           stateOverride ??
@@ -2371,9 +2534,6 @@ export abstract class BaseGameRoom<
     state.phase = readString(source.phase, LIFECYCLE.WAITING);
     state.startedAt = readNumber(source.startedAt, 0);
     state.hostUserId = readString(source.hostUserId, "");
-    this.setStake(
-      readStake(source.stake, state.targetPlayers) ?? { amount: 0, split: [100] },
-    );
     if (typeof source.turnDurationMs === "number") {
       state.turnDurationMs = Math.max(0, Math.trunc(source.turnDurationMs));
     }

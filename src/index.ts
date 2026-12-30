@@ -8,6 +8,7 @@
  * See: https://docs.colyseus.io/server
  */
 import { listen } from "@colyseus/tools";
+import { startPaidChecks } from "./paid/check.js";
 import { roomSnapshotStore } from "./rooms/room-snapshot-store.js";
 
 // Import Colyseus config
@@ -18,6 +19,7 @@ const existingBeforeListen = app.options.beforeListen;
 app.options.beforeListen = async () => {
   await existingBeforeListen?.();
   await roomSnapshotStore.restoreRooms();
+  startPaidChecks();
 };
 
 // Create and listen on 2567 (or PORT environment variable.)

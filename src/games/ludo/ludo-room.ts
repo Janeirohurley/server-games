@@ -1,3 +1,5 @@
+import { randomInt } from "node:crypto";
+
 import { Client, CloseCode, type Delayed } from "colyseus";
 
 import {
@@ -203,7 +205,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     if (this.state.currentTurn !== player.userId) return;
     if (this.state.diceValue !== 0) return; // dice already rolled
 
-    const value = 1 + Math.floor(Math.random() * 6);
+    const value = randomInt(1, 7);
     this.state.diceValue = value;
     this.refreshDeadline();
 

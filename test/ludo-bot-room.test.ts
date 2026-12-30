@@ -244,7 +244,7 @@ describe("LudoRoom — bot play", () => {
 
     it(`${game}: leaving a running match counts as a loss, once`, async () => {
       const reports: Array<{
-        participants: Array<{ userId: string; outcome?: string }>;
+        participants: Array<{ userId: string; outcome?: string; leftEarly?: boolean }>;
       }> = [];
       const restore = installPlatformStub({ reports });
       try {
@@ -279,6 +279,9 @@ describe("LudoRoom — bot play", () => {
           ),
         );
         assert.strictEqual(reports[0].participants.length, names.length);
+        for (const { userId, leftEarly } of reports[0].participants) {
+          assert.strictEqual(leftEarly, userId !== names.at(-1), userId);
+        }
       } finally {
         restore();
       }

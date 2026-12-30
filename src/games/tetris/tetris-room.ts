@@ -1,3 +1,5 @@
+import { randomInt } from "node:crypto";
+
 import { Client, CloseCode, type Delayed } from "colyseus";
 
 import { BaseGameRoom } from "../../rooms/base-game-room.js";
@@ -80,9 +82,9 @@ export class TetrisRoom extends BaseGameRoom<TetrisState> {
     const seated = [...this.state.players.values()].sort(
       (a, b) => a.seat - b.seat,
     );
-    // La graine n'a pas besoin d'être secrète : le but est seulement que tous
-    // les joueurs reçoivent la même suite de pièces.
-    const seed = Math.floor(Math.random() * 0x1_0000_0000) >>> 0;
+    // Tous les joueurs reçoivent la même suite de pièces, que personne ne peut
+    // deviner : des points peuvent être en jeu.
+    const seed = randomInt(0x1_0000_0000);
 
     this.match = new TetrisMatch({
       userIds: seated.map((player) => player.userId),

@@ -27,6 +27,8 @@ export interface RealtimeIdentity {
   gamerTag?: string;
   /** Avatar URL from the gamer profile, when the player set one. */
   avatarUrl?: string | null;
+  /** Country of a public profile; the platform leaves out the private ones. */
+  country?: string;
   /** True for anonymous spectators — cannot hold a seat or run the room. */
   guest?: boolean;
 }
@@ -57,6 +59,7 @@ async function verifyWithIssuer(
   name: string;
   gamerTag?: string;
   avatarUrl?: string | null;
+  country?: string;
   guest?: true;
 }> {
   if (!token || typeof token !== "string") {
@@ -88,6 +91,10 @@ async function verifyWithIssuer(
     name,
     gamerTag,
     avatarUrl,
+    country:
+      typeof payload.country === "string" && /^[A-Z]{2}$/.test(payload.country)
+        ? payload.country
+        : undefined,
     guest: payload.guest === true ? true : undefined,
   };
 }
@@ -108,6 +115,7 @@ export async function verifyRealtimeToken(
     name: identity.name,
     gamerTag: identity.gamerTag,
     avatarUrl: identity.avatarUrl,
+    country: identity.country,
   };
 }
 

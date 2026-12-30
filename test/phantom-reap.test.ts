@@ -663,9 +663,12 @@ describe("phantom reaping after the reconnection grace", () => {
   });
 
   it("rehydrates lobby players and join-request state from a restart snapshot", async () => {
-    const room = (await colyseus.createRoom("ludo", {
-      targetPlayers: 2,
-      restoreState: {
+    const listing = await roomSnapshotStore.restoreSnapshot({
+      roomId: "restored-lobby-id-000",
+      roomName: "ludo",
+      options: { targetPlayers: 2 },
+      savedAt: Date.now(),
+      state: {
         targetPlayers: 2,
         phase: "waiting",
         startedAt: 0,
@@ -705,7 +708,8 @@ describe("phantom reaping after the reconnection grace", () => {
           },
         },
       },
-    })) as LudoRoom;
+    });
+    const room = colyseus.getRoomById<LudoRoom>(listing.roomId);
 
     assert.strictEqual(room.state.hostUserId, "user-a");
     assert.strictEqual(room.state.players.get("user-a")?.connected, false);
@@ -724,6 +728,34 @@ describe("phantom reaping after the reconnection grace", () => {
       "old spectator transports are not restored",
     );
     assert.strictEqual(room.state.turnDurationMs, 60_000);
+  });
+
+  it("never believes a state, a host, an id or a past sent by a client", async () => {
+    const before = Date.now();
+    const room = (await colyseus.createRoom("ludo", {
+      targetPlayers: 2,
+      restoreRoomId: "chosen-id",
+      creatorUserId: "victim",
+      openedAt: 1,
+      countries: { "user-a": "FR" },
+      restoreState: {
+        phase: "finished",
+        hostUserId: "victim",
+        players: { victim: { userId: "victim", name: "Victim", seat: 0 } },
+      },
+    })) as LudoRoom;
+
+    assert.notStrictEqual(room.roomId, "chosen-id");
+    assert.strictEqual(room.state.phase, "waiting");
+    assert.strictEqual(room.state.hostUserId, "");
+    assert.strictEqual(room.state.players.size, 0);
+    assert.ok(room.metadata.openedAt >= before);
+
+    // The one who opens it is its host, as at any table.
+    await colyseus.connectTo(room, { token: await mintToken("user-a", "Alice") });
+    await tick();
+    assert.strictEqual(room.state.hostUserId, "user-a");
+    assert.strictEqual(room.metadata.hostCountry, "");
   });
 
   it("restores a lobby with the historical room id used by invite links", async () => {
