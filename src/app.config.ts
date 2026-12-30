@@ -18,6 +18,7 @@ import { CheckersRoom } from "./games/checkers/checkers-room.js";
 import { ChessRoom } from "./games/chess/chess-room.js";
 import { RallyRoom } from "./games/rally/rally-room.js";
 import { TetrisRoom } from "./games/tetris/tetris-room.js";
+import { IkibuguzoRoom } from "./games/ikibuguzo/ikibuguzo-room.js";
 import { LIFECYCLE } from "./rooms/schema/lobby-state.js";
 import { publicRooms, seatOf } from "./rooms/public-list.js";
 import { checkPaidTables } from "./paid/check.js";
@@ -63,6 +64,7 @@ const server = defineServer({
     chess: defineRoom(ChessRoom),
     rally: defineRoom(RallyRoom),
     tetris: defineRoom(TetrisRoom),
+    ikibuguzo: defineRoom(IkibuguzoRoom),
   },
 
   /**

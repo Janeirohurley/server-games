@@ -65,6 +65,12 @@ export const GAMES: readonly GameDefinition[] = [
     maxPlayers: 10,
     allowedPlayerCounts: [2, 3, 4, 5, 6, 7, 8, 9, 10],
   },
+  {
+    id: "ikibuguzo",
+    name: "Ikibuguzo",
+    minPlayers: 2,
+    maxPlayers: 2,
+  },
 ] as const;
 
 export function getGameDefinition(gameId: string): GameDefinition | undefined {
