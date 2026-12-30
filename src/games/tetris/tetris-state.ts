@@ -1,5 +1,6 @@
 import { schema, t, type SchemaType } from "@colyseus/schema";
 
+import { StakeSchema } from "../../stakes/stake.js";
 import type {
   LobbyPlayerLike,
   LobbyPlayersMapLike,
@@ -75,6 +76,7 @@ export const TetrisStateSchema = schema({
   pendingPlayerRequests: t.map(PendingRequestSchema),
   joinRequestResults: t.map(JoinRequestResultSchema),
   spectators: t.map(SpectatorSchema),
+  stake: t.ref(StakeSchema),
 
   // --- partie ---
   /** Nombre de joueurs encore en vie ; 0 avant le départ. */

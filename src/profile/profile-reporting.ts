@@ -19,10 +19,14 @@ export interface ParticipantReport {
     userId: string;
     /** "win" | "loss" | "draw" — decided by the room, never by the player. */
     outcome: "win" | "loss" | "draw";
+    /** Rank at the end, ties allowed; absent for someone who left. */
+    place?: number;
     /** Seat index at match end. */
     seat: number;
     /** Server-measured match duration, in seconds. */
     durationSeconds: number;
+    /** Gone before the end: the match does not count for a referral. */
+    leftEarly: boolean;
 }
 
 export interface MatchReport {
@@ -32,7 +36,7 @@ export interface MatchReport {
 }
 
 /** Stable HMAC over the exact bytes that are sent. */
-async function sign(body: string): Promise<string> {
+export async function sign(body: string): Promise<string> {
     const { createHmac } = await import("node:crypto");
     return createHmac("sha256", getSecret()).update(body, "utf8").digest("hex");
 }
@@ -47,18 +51,26 @@ function getSecret(): string {
     return secret;
 }
 
-function platformBaseUrl(): string {
+export function platformBaseUrl(): string {
     return (process.env.PLATFORM_URL ?? DEFAULT_PLATFORM_URL).replace(
         /\/$/,
         "",
     );
 }
 
+/** What a player received from the pot of a paid match. */
+export interface StakePayout {
+    userId: string;
+    amountMinor: number;
+}
+
 /**
  * Report a finished match. Resolves when the platform acknowledged (or
  * after the last attempt failed); never rejects, never throws.
  */
-export async function reportMatchFinished(report: MatchReport): Promise<void> {
+export async function reportMatchFinished(
+    report: MatchReport,
+): Promise<void> {
     const body = JSON.stringify({
         gameId: report.gameId,
         roomId: report.roomId,
@@ -87,7 +99,8 @@ export async function reportMatchFinished(report: MatchReport): Promise<void> {
                 signal: AbortSignal.timeout(INGESTION_TIMEOUT_MS),
             });
 
-            if (response.ok) return; // recorded (or a benign duplicate)
+            // Recorded (or a benign duplicate).
+            if (response.ok) return;
 
             // 4xx (other than 429) will never get better by retrying.
             if (response.status >= 400 && response.status < 500 && response.status !== 429) {
@@ -111,4 +124,5 @@ export async function reportMatchFinished(report: MatchReport): Promise<void> {
             await new Promise((resolve) => setTimeout(resolve, attempt * 1_000));
         }
     }
+    return;
 }

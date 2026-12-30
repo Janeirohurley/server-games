@@ -1,5 +1,6 @@
 import { schema, t, type SchemaType } from "@colyseus/schema";
 
+import { StakeSchema } from "../../stakes/stake.js";
 import type {
   LobbyPlayerLike,
   LobbyPlayersMapLike,
@@ -78,6 +79,7 @@ export const CheckersStateSchema = schema({
   pendingPlayerRequests: t.map(PendingRequestSchema),
   joinRequestResults: t.map(JoinRequestResultSchema),
   spectators: t.map(SpectatorSchema),
+  stake: t.ref(StakeSchema),
 
   // --- checkers-specific fields ---
   /** 64-character board encoding; empty until the match starts. */

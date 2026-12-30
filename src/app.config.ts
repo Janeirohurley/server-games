@@ -18,7 +18,10 @@ import { CheckersRoom } from "./games/checkers/checkers-room.js";
 import { ChessRoom } from "./games/chess/chess-room.js";
 import { RallyRoom } from "./games/rally/rally-room.js";
 import { TetrisRoom } from "./games/tetris/tetris-room.js";
+import { IkibuguzoRoom } from "./games/ikibuguzo/ikibuguzo-room.js";
 import { LIFECYCLE } from "./rooms/schema/lobby-state.js";
+import { publicRooms, seatOf } from "./rooms/public-list.js";
+import { checkPaidTables } from "./paid/check.js";
 import { getRealtimeTokenSecret } from "./auth/verify-token.js";
 import { admin } from "@colyseus/admin";
 import { createAdminDatabase } from "./admin/database.js";
@@ -61,6 +64,7 @@ const server = defineServer({
     chess: defineRoom(ChessRoom),
     rally: defineRoom(RallyRoom),
     tetris: defineRoom(TetrisRoom),
+    ikibuguzo: defineRoom(IkibuguzoRoom),
   },
 
   /**
@@ -86,29 +90,38 @@ const server = defineServer({
     api_rooms: createEndpoint(
       "/api/rooms/:gameId",
       { method: "GET" },
+      async (ctx) => publicRooms(ctx.params.gameId),
+    ),
+
+    /*
+     * The same list for all the games at once: « Parties », « En ce moment »,
+     * the library and the menu read this one.
+     */
+    api_all_rooms: createEndpoint("/api/rooms", { method: "GET" }, async () =>
+      publicRooms(),
+    ),
+
+    /*
+     * Where one player still sits, for « Ta partie continue ». The site asks
+     * for the signed-in player only: same shared secret as below.
+     */
+    api_admin_seat: createEndpoint(
+      "/api/admin/seat",
+      { method: "GET" },
       async (ctx) => {
-        const gameId = ctx.params.gameId;
-        const rooms = await matchMaker.query({ name: gameId });
-        return {
-          rooms: rooms
-            .filter(
-              (room) =>
-                room.metadata?.phase !== LIFECYCLE.CLOSED &&
-                room.metadata?.gameId !== undefined,
-            )
-            .map((room) => ({
-              roomId: room.roomId,
-              metadata: {
-                gameId: String(room.metadata?.gameId ?? gameId),
-                gameName: String(room.metadata?.gameName ?? gameId),
-                targetPlayers: Number(room.metadata?.targetPlayers ?? 0),
-                players: Number(room.metadata?.players ?? 0),
-                maxPlayers: Number(room.metadata?.maxPlayers ?? 0),
-                spectators: Number(room.metadata?.spectators ?? 0),
-                phase: String(room.metadata?.phase ?? LIFECYCLE.WAITING),
-              },
-            })),
-        };
+        let expected: string | undefined;
+        try {
+          expected = getRealtimeTokenSecret();
+        } catch {
+          // Refused below.
+        }
+        if (!expected || ctx.getHeader("x-realtime-token-secret") !== expected) {
+          return new Response(JSON.stringify({ error: "Forbidden" }), {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return { seat: await seatOf(String(ctx.query?.userId ?? "")) };
       },
     ),
 
@@ -166,6 +179,31 @@ const server = defineServer({
               },
             })),
         };
+      },
+    ),
+
+    /*
+     * The site closed the paid matches, or gave entries back: check now
+     * instead of within the minute. Same shared secret as above.
+     */
+    api_admin_paid_check: createEndpoint(
+      "/api/admin/paid-check",
+      { method: "POST" },
+      async (ctx) => {
+        let expected: string | undefined;
+        try {
+          expected = getRealtimeTokenSecret();
+        } catch {
+          // Refused below.
+        }
+        if (!expected || ctx.getHeader("x-realtime-token-secret") !== expected) {
+          return new Response(JSON.stringify({ error: "Forbidden" }), {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        await checkPaidTables();
+        return { ok: true };
       },
     ),
 

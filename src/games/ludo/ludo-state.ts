@@ -1,5 +1,6 @@
 import { schema, t, type SchemaType } from "@colyseus/schema";
 
+import { StakeSchema } from "../../stakes/stake.js";
 import {
   JoinRequestResultSchema,
   PendingRequestSchema,
@@ -21,7 +22,7 @@ import {
  *   homeColumnStart .. finishedPosition-1 → private home column (6 cells)
  *   finishedPosition    → finished (center)
  *
- * TWO BOARDS, CHOSEN ONCE PER TABLE FROM `targetPlayers`:
+ * THREE BOARDS, CHOSEN ONCE PER TABLE FROM `targetPlayers`:
  *
  *   classic (2-4 players): a four-armed cross, the board a player expects.
  *     One shared ring of 52 cells, home column at 51-56, finish at 57.
@@ -38,6 +39,10 @@ import {
  *     k * 13, so the six starts are exactly equidistant; a five-player
  *     table uses the same board with the sixth arm left empty (its cells
  *     stay walkable, and its start and star stay safe).
+ *
+ *   octo (7-8 players): the same star with eight arms, so 104 ring cells,
+ *     the home column at 103-108 and the finish at 109. Its `shape` is "hex"
+ *     too: same rules, only the number of arms differs.
  *
  * The values are NOT module constants for the rules: they live on the
  * LudoTrack of the table, because two rooms of different sizes run at the
@@ -67,6 +72,10 @@ export const HEX_FINISHED_POSITION = HEX_HOME_COLUMN_START + 6; // 83
 export const HEX_STAR_OFFSET = 8;
 /** First table size that plays on the hexagonal board. */
 export const HEX_MIN_PLAYER_COUNT = 5;
+/** Eight-armed board (7-8 players). */
+export const OCTO_ARM_COUNT = 8;
+/** First table size that plays on the eight-armed board. */
+export const OCTO_MIN_PLAYER_COUNT = 7;
 /**
  * Per-turn budgets the host may pick (ms). 0 = no time limit. Mirror on
  * the platform client (`LUDO_TURN_DURATION_OPTIONS`).
@@ -76,7 +85,7 @@ export const TURN_DURATION_OPTIONS = [0, 30_000, 60_000, 90_000] as const;
 export const TURN_DURATION_DEFAULT = 30_000;
 
 /**
- * The six seats, in turn order. A table of N players uses the FIRST N
+ * The eight seats, in turn order. A table of N players uses the FIRST N
  * of these, so a four-player table keeps yellow/red/blue/green exactly
  * as it was — a two-player table is yellow vs red, never a random pair.
  */
@@ -87,6 +96,8 @@ export const LUDO_PALETTE = [
   "green",
   "orange",
   "purple",
+  "pink",
+  "turquoise",
 ] as const;
 export type LudoColor = (typeof LUDO_PALETTE)[number];
 
@@ -130,13 +141,13 @@ export const MAX_PLAYER_COUNT = LUDO_PALETTE.length;
  */
 export interface LudoTrack {
   readonly playerCount: number;
-  /** Which board this table plays on. */
+  /** Which board this table plays on: the cross, or a star of six or eight arms. */
   readonly shape: "classic" | "hex";
-  /** Number of shared ring cells: 52 (classic) or 78 (hex). */
+  /** Number of shared ring cells: 52 (classic), 78 or 104 (star). */
   readonly ringLength: number;
-  /** First home-column position: 51 (classic) or 77 (hex). */
+  /** First home-column position: 51 (classic), 77 or 103 (star). */
   readonly homeColumnStart: number;
-  /** Position of the center: 57 (classic) or 83 (hex). */
+  /** Position of the center: 57 (classic), 83 or 109 (star). */
   readonly finishedPosition: number;
   readonly colors: readonly LudoColor[];
   /** Start offset on the shared ring, per color. */
@@ -158,7 +169,7 @@ export interface LudoTrack {
  * Build the track for a table of `playerCount` players.
  *
  * Throws on an unsupported count rather than clamping: a caller that
- * passes 7 or 0 has a bug, and silently giving it a 6-player board would
+ * passes 9 or 0 has a bug, and silently giving it an 8-player board would
  * hide that bug behind a table that looks almost right.
  */
 export function createTrack(playerCount: number): LudoTrack {
@@ -174,7 +185,9 @@ export function createTrack(playerCount: number): LudoTrack {
 
   const colors = LUDO_PALETTE.slice(0, playerCount) as LudoColor[];
   const hex = playerCount >= HEX_MIN_PLAYER_COUNT;
-  const ringLength = hex ? HEX_RING_LENGTH : RING_LENGTH;
+  const armCount = playerCount >= OCTO_MIN_PLAYER_COUNT ? OCTO_ARM_COUNT : HEX_ARM_COUNT;
+  const ringLength = hex ? armCount * HEX_ARM_LENGTH : RING_LENGTH;
+  const homeColumnStart = hex ? ringLength - 1 : HOME_COLUMN_START;
 
   const offsets = new Map<LudoColor, number>();
   const safeCells = new Set<number>();
@@ -185,9 +198,9 @@ export function createTrack(playerCount: number): LudoTrack {
       offsets.set(colors[seat], seat * HEX_ARM_LENGTH);
     }
     // The safe cells belong to the BOARD, not to who sits at it: the empty
-    // arm of a five-player table keeps its start and its star, so the two
-    // hexagonal tables are the same drawing.
-    for (let arm = 0; arm < HEX_ARM_COUNT; arm += 1) {
+    // arm of a five- or seven-player table keeps its start and its star, so
+    // two tables on the same star are the same drawing.
+    for (let arm = 0; arm < armCount; arm += 1) {
       safeCells.add(arm * HEX_ARM_LENGTH);
       safeCells.add(arm * HEX_ARM_LENGTH + HEX_STAR_OFFSET);
     }
@@ -217,8 +230,8 @@ export function createTrack(playerCount: number): LudoTrack {
     playerCount,
     shape: hex ? "hex" : "classic",
     ringLength,
-    homeColumnStart: hex ? HEX_HOME_COLUMN_START : HOME_COLUMN_START,
-    finishedPosition: hex ? HEX_FINISHED_POSITION : FINISHED_POSITION,
+    homeColumnStart,
+    finishedPosition: homeColumnStart + 6,
     colors,
     offsets,
     safeCells,
@@ -269,6 +282,8 @@ const LudoPlayerSchemaFields = {
   botDifficulty: t.string().default(""),
   /** Finished piece count, maintained by the room for cheap victory checks. */
   finished: t.uint8().default(0),
+  /** Order of arrival, 0 while still playing. */
+  place: t.uint8().default(0),
   pieces: t.array(LudoPieceSchema),
 };
 
@@ -290,6 +305,7 @@ export const LudoStateSchema = schema({
   pendingPlayerRequests: t.map(PendingRequestSchema),
   joinRequestResults: t.map(JoinRequestResultSchema),
   spectators: t.map(SpectatorSchema),
+  stake: t.ref(StakeSchema),
 
   // --- ludo-specific fields ---
   /** userId of whoever may roll/move right now; empty between matches. */

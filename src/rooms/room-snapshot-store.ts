@@ -28,6 +28,8 @@ export interface PersistedRoomSnapshot {
     targetPlayers?: number;
     creatorUserId?: string;
     reconnectionGrace?: number;
+    openedAt?: number;
+    countries?: Record<string, string>;
   };
   state: Record<string, unknown>;
   savedAt: number;
@@ -44,6 +46,16 @@ class RoomSnapshotStore {
   private sql: Sql | undefined;
   private initialized: Promise<boolean> | undefined;
   private disabled = false;
+  /** The snapshots being restored, by the very object handed to the room. */
+  private readonly inRestore = new WeakMap<object, PersistedRoomSnapshot>();
+
+  /**
+   * The snapshot this process is restoring with that state. A state sent by a
+   * client is another object, whatever it contains: it is never found here.
+   */
+  restoring(state: unknown): PersistedRoomSnapshot | undefined {
+    return state && typeof state === "object" ? this.inRestore.get(state) : undefined;
+  }
 
   private get enabled() {
     return (
@@ -202,12 +214,13 @@ class RoomSnapshotStore {
 
   async restoreSnapshot(snapshot: PersistedRoomSnapshot) {
     // Colyseus' public createRoom() always generates a new id in production
-    // and silently ignores restoreRoomId. The internal restoration path is
+    // and takes no other one. The internal restoration path is
     // the only supported way to preserve the invite URL. Startup runs before
     // listen() accepts clients, so temporarily enabling its restore branch is
     // race-free and is reverted immediately.
     const previousDevMode = isDevMode;
     setDevMode(true);
+    this.inRestore.set(snapshot.state, snapshot);
     try {
       return await matchMaker.handleCreateRoom(
         snapshot.roomName,
@@ -218,6 +231,7 @@ class RoomSnapshotStore {
         snapshot.roomId,
       );
     } finally {
+      this.inRestore.delete(snapshot.state);
       setDevMode(previousDevMode);
     }
   }

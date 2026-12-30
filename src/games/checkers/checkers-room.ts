@@ -1,7 +1,10 @@
 import { Client, type Delayed } from "colyseus";
 
 import { BaseGameRoom } from "../../rooms/base-game-room.js";
-import type { LobbyPlayerLike } from "../../rooms/schema/lobby-state.js";
+import {
+  carryLobbyPlayer,
+  type LobbyPlayerLike,
+} from "../../rooms/schema/lobby-state.js";
 import { getGameDefinition } from "../registry.js";
 import {
   CheckersPlayerSchema,
@@ -80,14 +83,7 @@ export class CheckersRoom extends BaseGameRoom<CheckersState> {
 
     players.forEach((lobbyPlayer, index) => {
       const player = new CheckersPlayerSchema();
-      player.userId = lobbyPlayer.userId;
-      player.name = lobbyPlayer.name;
-      player.sessionId = lobbyPlayer.sessionId;
-      player.seat = lobbyPlayer.seat;
-      player.connected = lobbyPlayer.connected;
-      player.avatarUrl = lobbyPlayer.avatarUrl;
-      player.isBot = lobbyPlayer.isBot;
-      player.botDifficulty = lobbyPlayer.botDifficulty;
+      carryLobbyPlayer(lobbyPlayer, player);
       player.color = colorForSeat(index);
       this.state.players.set(lobbyPlayer.userId, player);
     });

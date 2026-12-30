@@ -33,12 +33,12 @@ export const GAMES: readonly GameDefinition[] = [
     id: "ludo",
     name: "Ludo",
     minPlayers: 2,
-    // Six seats is the size of the colour palette in `ludo-state.ts`
-    // (LUDO_PALETTE). Raising it past six would hand two players the
+    // Eight seats is the size of the colour palette in `ludo-state.ts`
+    // (LUDO_PALETTE). Raising it past eight would hand two players the
     // same colour, which would make their paths identical and captures
     // between them undecidable.
-    maxPlayers: 6,
-    allowedPlayerCounts: [2, 3, 4, 5, 6],
+    maxPlayers: 8,
+    allowedPlayerCounts: [2, 3, 4, 5, 6, 7, 8],
   },
   {
     id: "checkers",
@@ -64,6 +64,12 @@ export const GAMES: readonly GameDefinition[] = [
     minPlayers: 2,
     maxPlayers: 10,
     allowedPlayerCounts: [2, 3, 4, 5, 6, 7, 8, 9, 10],
+  },
+  {
+    id: "ikibuguzo",
+    name: "Ikibuguzo",
+    minPlayers: 2,
+    maxPlayers: 2,
   },
 ] as const;
 

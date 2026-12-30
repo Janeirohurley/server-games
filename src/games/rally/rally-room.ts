@@ -1,7 +1,10 @@
 import { Client, type Delayed } from "colyseus";
 
 import { BaseGameRoom } from "../../rooms/base-game-room.js";
-import type { LobbyPlayerLike } from "../../rooms/schema/lobby-state.js";
+import {
+  carryLobbyPlayer,
+  type LobbyPlayerLike,
+} from "../../rooms/schema/lobby-state.js";
 import { getGameDefinition } from "../registry.js";
 import {
   RallyPlayerSchema,
@@ -12,8 +15,10 @@ import {
 import { FIXED_STEP_SECONDS, RallyMatch } from "./engine/index.js";
 import type { RallyEvent, Side } from "./engine/index.js";
 
-/** How often the simulation advances, in milliseconds. */
-const STEP_MS = 1000 / 120;
+/** One step of the simulation, in milliseconds. */
+const STEP_MS = FIXED_STEP_SECONDS * 1000;
+/** After a stall, the match catches up at most this much. */
+const MAX_BEHIND_MS = 250;
 /** How often the world is published to the clients. */
 const PATCH_MS = 1000 / 30;
 
@@ -49,6 +54,9 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
 
   private match?: RallyMatch;
   private loop?: Delayed;
+  /** Room time already looked at, and what is still to be played of it. */
+  private seenMs = 0;
+  private behindMs = 0;
   /** side → userId, resolved once the match starts. */
   private sides = new Map<Side, string>();
 
@@ -75,13 +83,7 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
     this.sides.clear();
     players.forEach((lobbyPlayer, index) => {
       const player = new RallyPlayerSchema();
-      player.userId = lobbyPlayer.userId;
-      player.name = lobbyPlayer.name;
-      player.sessionId = lobbyPlayer.sessionId;
-      player.seat = lobbyPlayer.seat;
-      player.connected = lobbyPlayer.connected;
-      player.isBot = lobbyPlayer.isBot;
-      player.botDifficulty = lobbyPlayer.botDifficulty;
+      carryLobbyPlayer(lobbyPlayer, player);
       player.side = index === 0 ? 0 : 1;
       this.state.players.set(lobbyPlayer.userId, player);
       this.sides.set(player.side as Side, player.userId);
@@ -96,6 +98,8 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
     this.publish();
 
     this.loop?.clear();
+    this.seenMs = this.clock.elapsedTime;
+    this.behindMs = 0;
     this.loop = this.clock.setInterval(() => this.advance(), STEP_MS);
 
     // Publish a little less often than we simulate; clients smooth the gap.
@@ -110,14 +114,7 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
         reason: event.reason,
         matchOver: event.matchOver,
       });
-      if (event.matchOver) {
-        this.state.winnerUserId = this.sides.get(event.side) ?? "";
-        this.finishMatch();
-        this.loop?.clear();
-        this.broadcast("gameFinished", {
-          winnerUserId: this.state.winnerUserId,
-        });
-      }
+      if (event.matchOver) this.endMatch(event.side);
       return;
     }
 
@@ -131,9 +128,17 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
     }
   }
 
+  /** The room clock ticks slower than the simulation: play every step due. */
   private advance() {
-    if (!this.match || this.state.phase !== "playing") return;
-    this.match.step(FIXED_STEP_SECONDS);
+    const now = this.clock.elapsedTime;
+    this.behindMs += Math.min(now - this.seenMs, MAX_BEHIND_MS);
+    this.seenMs = now;
+
+    // The step that ends the match stops here, and its score is still published.
+    while (this.behindMs >= STEP_MS && this.state.phase === "playing") {
+      this.match?.step(FIXED_STEP_SECONDS);
+      this.behindMs -= STEP_MS;
+    }
     this.publish();
   }
 
@@ -176,6 +181,30 @@ export class RallyRoom extends BaseGameRoom<RallyState> {
     if (side === null || !this.match) return;
     // The engine refuses a serve from the side that does not have it.
     this.match.serveFor(side);
+  }
+
+  /**
+   * A rally needs two paddles and has no turn clock: whoever stays wins.
+   * Decided BEFORE the base room frees the seat, so the match report still
+   * counts the leaver as the loser.
+   */
+  public override onLeave(client: Client, code?: number) {
+    const leaver = this.departingPlayer(client, code) as
+      | RallyPlayer
+      | undefined;
+    if (leaver) {
+      this.match = undefined;
+      this.state.matchState = "over";
+      this.endMatch(leaver.side === 0 ? 1 : 0);
+    }
+    super.onLeave(client, code);
+  }
+
+  private endMatch(winner: Side) {
+    this.state.winnerUserId = this.sides.get(winner) ?? "";
+    this.finishMatch();
+    this.loop?.clear();
+    this.broadcast("gameFinished", { winnerUserId: this.state.winnerUserId });
   }
 
   /** Which side this connection owns, or null if it owns none. */

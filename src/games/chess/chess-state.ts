@@ -1,5 +1,6 @@
 import { schema, t, type SchemaType } from "@colyseus/schema";
 
+import { StakeSchema } from "../../stakes/stake.js";
 import type {
   LobbyPlayerLike,
   LobbyPlayersMapLike,
@@ -76,6 +77,7 @@ export const ChessStateSchema = schema({
   pendingPlayerRequests: t.map(PendingRequestSchema),
   joinRequestResults: t.map(JoinRequestResultSchema),
   spectators: t.map(SpectatorSchema),
+  stake: t.ref(StakeSchema),
 
   // --- chess-specific fields ---
   /** FEN of the authoritative position; empty until the match starts. */

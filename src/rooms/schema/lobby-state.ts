@@ -1,4 +1,5 @@
 import { schema, t, type SchemaType } from "@colyseus/schema";
+import { StakeSchema, type StakeLike } from "../../stakes/stake.js";
 import type { GameDefinition } from "../../games/registry.js";
 
 /**
@@ -124,6 +125,7 @@ export const LobbyStateSchema = schema({
   joinRequestResults: t.map(JoinRequestResultSchema),
   /** Read-only onlookers — disjoint from players, outside capacity. */
   spectators: t.map(SpectatorSchema),
+  stake: t.ref(StakeSchema),
 });
 
 export type LobbyState = SchemaType<typeof LobbyStateSchema>;
@@ -206,6 +208,27 @@ export interface LobbyJoinRequestResultsMapLike {
   values(): Iterable<LobbyJoinRequestResultLike>;
 }
 
+/**
+ * Copy the lobby side of a player onto the richer record a game builds when
+ * the match starts. Every game goes through here: a field copied by hand and
+ * forgotten once lost the host's mute at the start of three games.
+ */
+export function carryLobbyPlayer(
+  from: LobbyPlayerLike,
+  to: LobbyPlayerLike,
+): void {
+  to.userId = from.userId;
+  to.name = from.name;
+  to.avatarUrl = from.avatarUrl;
+  to.sessionId = from.sessionId;
+  to.seat = from.seat;
+  to.connected = from.connected;
+  to.voiceMuted = from.voiceMuted;
+  to.adminMuted = from.adminMuted;
+  to.isBot = from.isBot;
+  to.botDifficulty = from.botDifficulty;
+}
+
 /** The lobby-related fields every game room state must expose. */
 export interface LobbyStateLike {
   gameId: string;
@@ -227,6 +250,7 @@ export interface LobbyStateLike {
   pendingPlayerRequests: LobbyPendingRequestsMapLike;
   joinRequestResults: LobbyJoinRequestResultsMapLike;
   spectators: LobbySpectatorsMapLike;
+  stake: StakeLike;
 }
 
 /** Helper: build the per-room metadata shown in room listings. */

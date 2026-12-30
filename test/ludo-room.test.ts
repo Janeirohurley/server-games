@@ -317,4 +317,105 @@ describe("LudoRoom", () => {
       "the deadline lies in the future of the match start",
     );
   });
+
+  /** A started match with `names.length` players, quick countdown. */
+  async function started(names: string[], options: Record<string, unknown> = {}) {
+    const room = (await colyseus.createRoom("ludo", {
+      targetPlayers: names.length,
+      ...options,
+    })) as LudoRoom;
+    room.startCountdownMs = 0;
+    const clients = [];
+    for (const name of names) {
+      clients.push(
+        await colyseus.connectTo(room, { token: await mintToken(name, name) }),
+      );
+      if (clients.length > 1) clients[0].send("approveJoin", { userId: name });
+      await tick();
+    }
+    if (options.noClock) clients[0].send("updateLobbySettings", { turnDurationMs: 0 });
+    await startMatch(clients[0], room);
+    return { room, clients };
+  }
+
+  it("gives the match to the last player at the table", async () => {
+    const { room, clients } = await started(["a", "b"]);
+    await clients[0].leave(true);
+    await tick();
+    assert.strictEqual(room.state.phase, "finished");
+    assert.strictEqual(room.state.winnerUserId, "b");
+  });
+
+  it("goes on without the player who left, turn included", async () => {
+    const { room, clients } = await started(["a", "b", "c"]);
+    assert.strictEqual(room.state.currentTurn, "a");
+    await clients[0].leave(true);
+    await tick();
+    assert.strictEqual(room.state.phase, "playing");
+    assert.strictEqual(room.state.currentTurn, "b");
+
+    // Someone leaving outside their turn does not steal it; one left wins.
+    await clients[2].leave(true);
+    await tick();
+    assert.strictEqual(room.state.winnerUserId, "b");
+  });
+
+  it("without a turn clock, plays around a player who never came back", async () => {
+    const { room, clients } = await started(["a", "b", "c"], {
+      noClock: true,
+      reconnectionGrace: 2,
+    });
+    clients[0].connection.close();
+    await tick();
+    assert.strictEqual(room.state.currentTurn, "a", "the grace is still running");
+    await new Promise((resolve) => setTimeout(resolve, 2_300));
+
+    assert.strictEqual(room.state.phase, "playing");
+    assert.strictEqual(room.state.currentTurn, "b");
+    assert.ok(room.state.players.has("a"), "the seat is still held");
+  });
+
+  it("lets the host give the seat of a leaver to a newcomer, pawns included", async () => {
+    const { room, clients } = await started(["a", "b", "c"]);
+    const left = room.state.players.get("c")!;
+    const color = left.color;
+    left.pieces[0].position = 20;
+    left.pieces[1].position = 57;
+    left.finished = 1;
+
+    // The table is full: nobody can ask for a seat yet.
+    const dora = await colyseus.connectTo(room, {
+      token: await mintToken("d", "Dora"),
+      mode: "watch",
+    });
+    dora.send("requestJoinAsPlayer", { requestId: "request-dora-1" });
+    await tick();
+    assert.strictEqual(room.state.pendingPlayerRequests.size, 0);
+
+    await clients[2].leave(true);
+    await tick();
+    assert.strictEqual(room.metadata?.players, 2);
+    dora.send("requestJoinAsPlayer", { requestId: "request-dora-2" });
+    await tick();
+    clients[0].send("approveJoin", { userId: "d" });
+    await tick();
+
+    const taken = room.state.players.get("d")!;
+    assert.strictEqual(room.state.phase, "playing");
+    assert.strictEqual(room.metadata?.players, 3);
+    assert.strictEqual(taken.color, color);
+    assert.strictEqual(taken.seat, 2);
+    assert.strictEqual(taken.finished, 1);
+    assert.deepStrictEqual(
+      taken.pieces.map((piece) => piece.position),
+      [20, 57, -1, -1],
+    );
+
+    // Leaving is final: "c" may watch, never sit down again.
+    await clients[1].leave(true);
+    await tick();
+    await assert.rejects(async () =>
+      colyseus.connectTo(room, { token: await mintToken("c", "c") }),
+    );
+  });
 });
