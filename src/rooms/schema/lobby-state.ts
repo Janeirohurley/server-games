@@ -126,6 +126,9 @@ export const LobbyStateSchema = schema({
   /** Read-only onlookers — disjoint from players, outside capacity. */
   spectators: t.map(SpectatorSchema),
   stake: t.ref(StakeSchema),
+  /** Closed by the site, then by the host: "chat,voice,video" (see site-rules.ts). */
+  siteOff: t.string().default(""),
+  hostOff: t.string().default(""),
 });
 
 export type LobbyState = SchemaType<typeof LobbyStateSchema>;
@@ -251,6 +254,8 @@ export interface LobbyStateLike {
   joinRequestResults: LobbyJoinRequestResultsMapLike;
   spectators: LobbySpectatorsMapLike;
   stake: StakeLike;
+  siteOff: string;
+  hostOff: string;
 }
 
 /** Helper: build the per-room metadata shown in room listings. */

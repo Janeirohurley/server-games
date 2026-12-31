@@ -1,3 +1,4 @@
+import { isRemoved } from "../auth/removed.js";
 import {
   Room,
   Client,
@@ -21,7 +22,8 @@ import {
 } from "./schema/lobby-state.js";
 import type { RealtimeIdentity } from "../auth/verify-token.js";
 import type { GameDefinition } from "../games/registry.js";
-import { RoomChat, type RoomChatRequest } from "./room-chat.js";
+import { RoomChat, type RoomChatRequest, type TypingParticipant } from "./room-chat.js";
+import { isClosed, onRules, TALK, talkList, type Talk } from "../site-rules.js";
 import { roomSnapshotStore, SNAPSHOT_TTL_MS } from "./room-snapshot-store.js";
 import { termsOf } from "../stakes/stake.js";
 import { PaidTable, readPaidEntry, type VoidReason } from "../paid/paid-table.js";
@@ -186,6 +188,9 @@ export abstract class BaseGameRoom<
   private endedByLoss = false;
   /** Won because the others were lost, while the winner is offline too. */
   private awaitedWinner?: { userId: string; settle: () => void };
+  /** Closed by an administrator for this table alone. */
+  private adminOff: Talk[] = [];
+  private stopRules?: () => void;
   private disposed = false;
   private closed = false;
   /** When the table really opened: Colyseus counts again after a restart. */
@@ -237,6 +242,9 @@ export abstract class BaseGameRoom<
     // Anyone may create a table with any options: only a snapshot this process
     // is restoring itself is believed, never one that came from a player.
     const restored = roomSnapshotStore.restoring(options.restoreState);
+    if (!restored && isClosed(`game:${def.id}`)) {
+      throw new ServerError(4_014, "Game is not available");
+    }
 
     /*
      * Validate the requested table size against the game's own list of
@@ -271,6 +279,9 @@ export abstract class BaseGameRoom<
       this.countries = { ...countries };
       if (creatorUserId) this.state.hostUserId = creatorUserId;
     }
+    this.adminOff = talkList(restored?.options.adminOff);
+    this.stopRules = onRules(() => this.applyTalk());
+    this.applyTalk();
     this.closed = this.state.phase === LIFECYCLE.CLOSED;
     if (this.closed || this.closing) {
       this.autoDispose = false;
@@ -346,6 +357,7 @@ export abstract class BaseGameRoom<
   /** Verify the platform JWT and remember the caller's identity. */
   public async onAuth(client: Client, options: JoinOptions = {}) {
     const identity = await this.verifyIdentity(options.token);
+    if (isRemoved(identity.userId)) throw new ServerError(4_003, "Not authenticated");
 
     // One simultaneous connection per user, whatever the role: a second
     // tab would fight over the same seat/spectator record. A session
@@ -588,7 +600,12 @@ export abstract class BaseGameRoom<
   /** A dropped player made it back inside the grace window. */
   public onReconnect(client: Client) {
     const identity = this.identities.get(client.sessionId);
-    if (!identity) return;
+    if (!identity) {
+      // Taken out by an administrator while their connection was lost.
+      client.send("accountClosed");
+      client.leave(CloseCode.CONSENTED);
+      return;
+    }
     this.releaseWaitingLobbyKeepAlive();
 
     const player = this.state.players.get(identity.userId);
@@ -621,9 +638,7 @@ export abstract class BaseGameRoom<
     this.handleDeparture(identity.userId, client.sessionId, kind);
 
     // No ghost "…" in the indicator: the session is over for good.
-    this.broadcast("chatTyping", {
-      users: this.chat.stopTyping(identity.userId),
-    });
+    this.sendTyping(this.chat.stopTyping(identity.userId));
   }
 
   // ------------------------------------------------------------------
@@ -698,7 +713,63 @@ export abstract class BaseGameRoom<
         client: Client,
         message: { userId?: string; muted?: boolean },
       ) => this.handleAdminMute(client, message),
+
+      // The host opens and closes the chat, the sound and the picture of
+      // their own table, before and during the match.
+      setTalk: (client: Client, message: { name?: unknown; open?: unknown }) => {
+        if (!this.isAdmin(client.sessionId)) return;
+        // One at a time: two quick orders never undo each other.
+        const others = this.state.hostOff.split(",").filter((name) => name !== message?.name);
+        this.state.hostOff = talkList(message?.open === true ? others : [...others, message?.name]).join();
+        this.applyTalk();
+        this.refreshMetadata();
+      },
     };
+  }
+
+  /** Called by the site, for an administrator (see app.config.ts). */
+  public setAdminOff(off: unknown) {
+    this.adminOff = talkList(off);
+    this.applyTalk();
+    this.refreshMetadata();
+  }
+
+  /** Called by the site for an excluded account: like leaving for good. */
+  public removePlayer(userId: string) {
+    const sessions = [...this.identities].flatMap(([sessionId, identity]) =>
+      identity.userId === userId ? [sessionId] : [],
+    );
+    for (const sessionId of sessions) {
+      const client = this.clients.find((item) => item.sessionId === sessionId);
+      if (client && this.liveSessions.has(sessionId)) {
+        // Said first: otherwise their screen takes it for a lost connection.
+        client.send("accountClosed");
+        client.leave(CloseCode.CONSENTED);
+        continue;
+      }
+      // Connection already lost: the seat is theirs one last time, to leave it.
+      const seat = this.state.players.get(userId) ?? this.state.spectators.get(userId);
+      if (seat?.sessionId === "") seat.sessionId = sessionId;
+      this.onLeave({ sessionId } as Client, CloseCode.CONSENTED);
+    }
+  }
+
+  private talkClosed(name: Talk): boolean {
+    return `${this.state.siteOff},${this.state.hostOff}`.split(",").includes(name);
+  }
+
+  /** The site has the last word: the host cannot open what it closed. */
+  private applyTalk() {
+    this.state.siteOff = TALK.filter(
+      (name) =>
+        isClosed(name) ||
+        isClosed(`${name}:${this.game.id}`) ||
+        this.adminOff.includes(name),
+    ).join();
+    if (this.talkClosed("chat")) this.sendTyping(this.chat.clearTyping());
+    if (this.talkClosed("voice")) {
+      for (const player of this.state.players.values()) player.voiceMuted = true;
+    }
   }
 
   /** A seated player toggles their logical microphone state. */
@@ -708,6 +779,7 @@ export abstract class BaseGameRoom<
 
     // An admin-imposed mute can only be lifted by the admin.
     if (player.adminMuted && message?.muted === false) return;
+    if (this.talkClosed("voice") && message?.muted === false) return;
 
     player.voiceMuted = message?.muted !== false;
   }
@@ -727,7 +799,7 @@ export abstract class BaseGameRoom<
     if (target.userId === this.state.hostUserId) return; // admin never mutes self
 
     target.adminMuted = message?.muted !== false;
-    target.voiceMuted = target.adminMuted;
+    target.voiceMuted = target.adminMuted || this.talkClosed("voice");
     // Tell everyone: the target's client disables their mic button and
     // flips the local track; other rosters refresh the dot.
     this.broadcast("voice:adminMuted", {
@@ -749,6 +821,10 @@ export abstract class BaseGameRoom<
     const sender = this.participantBySession(client.sessionId);
     if (!sender) {
       client.send("chatRejected", { reason: "not-in-room" });
+      return;
+    }
+    if (this.talkClosed("chat")) {
+      client.send("chatRejected", { reason: "closed" });
       return;
     }
 
@@ -775,13 +851,23 @@ export abstract class BaseGameRoom<
    */
   private handleChatTyping(client: Client, message: { isTyping?: boolean }) {
     const sender = this.participantBySession(client.sessionId);
-    if (!sender) return;
+    if (!sender || this.talkClosed("chat")) return;
 
     const users = this.chat.setTyping(
       { userId: sender.userId, username: sender.name },
       message?.isTyping !== false,
     );
-    this.broadcast("chatTyping", { users });
+    this.sendTyping(users);
+  }
+
+  /** Tells each person who else is typing: never themselves, on any of their screens. */
+  private sendTyping(users: TypingParticipant[]) {
+    for (const client of this.clients) {
+      const me = this.identities.get(client.sessionId)?.userId;
+      client.send("chatTyping", {
+        users: users.filter(({ userId }) => userId !== me),
+      });
+    }
   }
 
   /**
@@ -816,6 +902,7 @@ export abstract class BaseGameRoom<
    */
   public async onDispose() {
     this.disposed = true;
+    this.stopRules?.();
     if (this.paid?.opened && !this.closed && (!this.started || this.paidRunning)) {
       this.paidRunning = false;
       await this.paid.giveBack(this.started ? "outage" : "closed");
@@ -2385,6 +2472,9 @@ export abstract class BaseGameRoom<
       unit: this.state.stake.unit,
       rakeBps: this.state.stake.rakeBps,
       opening: Boolean(this.paid && !this.paid.opened),
+      siteOff: this.state.siteOff,
+      hostOff: this.state.hostOff,
+      adminOff: this.adminOff,
       // Bots are excluded from presence: a bot is not a person to show
       // "En ligne", and the platform has no profile surface for it.
       playerIds: [...this.state.players.values()]
@@ -2428,6 +2518,7 @@ export abstract class BaseGameRoom<
           reconnectionGrace: this.reconnectionGraceSeconds,
           openedAt: this.openedAt,
           countries: this.countries,
+          adminOff: this.adminOff,
         },
         state:
           stateOverride ??
@@ -2534,6 +2625,7 @@ export abstract class BaseGameRoom<
     state.phase = readString(source.phase, LIFECYCLE.WAITING);
     state.startedAt = readNumber(source.startedAt, 0);
     state.hostUserId = readString(source.hostUserId, "");
+    state.hostOff = talkList(readString(source.hostOff, "").split(",")).join();
     if (typeof source.turnDurationMs === "number") {
       state.turnDurationMs = Math.max(0, Math.trunc(source.turnDurationMs));
     }

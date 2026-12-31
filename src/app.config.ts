@@ -21,7 +21,9 @@ import { TetrisRoom } from "./games/tetris/tetris-room.js";
 import { IkibuguzoRoom } from "./games/ikibuguzo/ikibuguzo-room.js";
 import { LIFECYCLE } from "./rooms/schema/lobby-state.js";
 import { publicRooms, seatOf } from "./rooms/public-list.js";
-import { checkPaidTables } from "./paid/check.js";
+import { checkAgain } from "./paid/check.js";
+import { talkList } from "./site-rules.js";
+import { markRemoved, unmarkRemoved } from "./auth/removed.js";
 import { getRealtimeTokenSecret } from "./auth/verify-token.js";
 import { admin } from "@colyseus/admin";
 import { createAdminDatabase } from "./admin/database.js";
@@ -176,6 +178,9 @@ const server = defineServer({
                   ? (room.metadata.playerIds as unknown[]).map(String)
                   : [],
                 phase: String(room.metadata?.phase ?? LIFECYCLE.WAITING),
+                siteOff: String(room.metadata?.siteOff ?? ""),
+                hostOff: String(room.metadata?.hostOff ?? ""),
+                adminOff: talkList(room.metadata?.adminOff).join(),
               },
             })),
         };
@@ -202,8 +207,81 @@ const server = defineServer({
             headers: { "content-type": "application/json" },
           });
         }
-        await checkPaidTables();
+        await checkAgain();
         return { ok: true };
+      },
+    ),
+
+    /*
+     * An administrator closes the chat, the sound or the picture of one
+     * table: `{ roomId, off: ["chat"] }`. Same shared secret as above.
+     */
+    api_admin_room_talk: createEndpoint(
+      "/api/admin/room-talk",
+      { method: "POST" },
+      async (ctx) => {
+        let expected: string | undefined;
+        try {
+          expected = getRealtimeTokenSecret();
+        } catch {
+          // Refused below.
+        }
+        if (!expected || ctx.getHeader("x-realtime-token-secret") !== expected) {
+          return new Response(JSON.stringify({ error: "Forbidden" }), {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const { roomId, off } = (ctx.body ?? {}) as { roomId?: string; off?: unknown };
+        try {
+          await matchMaker.remoteRoomCall(String(roomId), "setAdminOff" as never, [off] as never);
+          return { ok: true };
+        } catch {
+          // The table closed in the meantime.
+          return { ok: false };
+        }
+      },
+    ),
+
+    /** ADMIN: takes an excluded player out of every table. Also ok when they sat nowhere. `back`: lets them in again. */
+    api_admin_remove_player: createEndpoint(
+      "/api/admin/remove-player",
+      { method: "POST" },
+      async (ctx) => {
+        let expected: string | undefined;
+        try {
+          expected = getRealtimeTokenSecret();
+        } catch {
+          // Refused below.
+        }
+        const json = (status: number, body: object) =>
+          new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+        if (!expected || ctx.getHeader("x-realtime-token-secret") !== expected) {
+          return json(403, { error: "Forbidden" });
+        }
+        const { userId, back } = (ctx.body ?? {}) as { userId?: unknown; back?: unknown };
+        if (typeof userId !== "string" || !userId) return json(400, { error: "userId" });
+        if (back === true) {
+          unmarkRemoved(userId);
+          return json(200, { ok: true });
+        }
+        markRemoved(userId);
+        // Every table: somebody who only asked for a seat is in no list.
+        const rooms = (await matchMaker.query({})).filter((room) => room.metadata?.gameId);
+        const missed = await Promise.all(
+          rooms.map(async ({ roomId }) => {
+            try {
+              await matchMaker.remoteRoomCall(roomId, "removePlayer" as never, [userId] as never);
+              return false;
+            } catch (error) {
+              // A table that closed in the meantime is no failure.
+              if ((await matchMaker.query({ roomId })).length === 0) return false;
+              console.error("[admin] remove player:", error);
+              return true;
+            }
+          }),
+        );
+        return missed.includes(true) ? json(503, { error: "table" }) : json(200, { ok: true });
       },
     ),
 

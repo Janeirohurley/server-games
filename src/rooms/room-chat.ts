@@ -31,7 +31,9 @@ export type ChatRejectionReason =
   | "invalid"
   | "empty"
   | "too-long"
-  | "rate-limited";
+  | "rate-limited"
+  /** The chat of this table is closed (see site-rules.ts). */
+  | "closed";
 
 /**
  * A string discriminant rather than a boolean: this project compiles
@@ -133,6 +135,12 @@ export class RoomChat {
     this.pruneTypingSet(now);
     this.typing.delete(userId);
     return this.typingUsers();
+  }
+
+  /** The chat closes: nobody is typing any more. */
+  public clearTyping(): TypingParticipant[] {
+    this.typing.clear();
+    return [];
   }
 
   /**

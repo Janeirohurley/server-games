@@ -306,6 +306,9 @@ export const LudoStateSchema = schema({
   joinRequestResults: t.map(JoinRequestResultSchema),
   spectators: t.map(SpectatorSchema),
   stake: t.ref(StakeSchema),
+  /** Closed by the site, then by the host: "chat,voice,video" (see site-rules.ts). */
+  siteOff: t.string().default(""),
+  hostOff: t.string().default(""),
 
   // --- ludo-specific fields ---
   /** userId of whoever may roll/move right now; empty between matches. */
