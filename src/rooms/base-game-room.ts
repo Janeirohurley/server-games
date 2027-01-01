@@ -103,6 +103,8 @@ export interface LobbySettingsInput {
   turnDurationMs?: number;
   /** The rules the game is played with, for the games that have several. */
   variant?: string;
+  /** Ludo: « oui » or « non », the help on the screens. */
+  hints?: string;
 }
 
 /**
@@ -2629,6 +2631,7 @@ export abstract class BaseGameRoom<
     const state = this.state as TState & {
       turnDurationMs?: number;
       variant?: string;
+      hints?: string;
     };
     state.targetPlayers = boundedUint8(source.targetPlayers, state.targetPlayers);
     state.phase = readString(source.phase, LIFECYCLE.WAITING);
@@ -2638,6 +2641,7 @@ export abstract class BaseGameRoom<
     if (state.variant !== undefined) {
       state.variant = readString(source.variant, state.variant);
     }
+    if (state.hints !== undefined) state.hints = readString(source.hints, state.hints);
     if (typeof source.turnDurationMs === "number") {
       state.turnDurationMs = Math.max(0, Math.trunc(source.turnDurationMs));
     }

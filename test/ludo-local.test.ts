@@ -85,6 +85,18 @@ describe("Ludo of Kinyinya — table", () => {
     return { room, a, b, start, put, see };
   }
 
+  it("the host opens the table with or without help", async () => {
+    const { room, a, b } = await table();
+    assert.strictEqual(room.state.hints, "oui");
+    b.send("updateLobbySettings", { hints: "non" });
+    a.send("updateLobbySettings", { hints: "toString" });
+    await wait();
+    assert.strictEqual(room.state.hints, "oui");
+    a.send("updateLobbySettings", { hints: "non" });
+    await wait();
+    assert.strictEqual(room.state.hints, "non");
+  });
+
   it("is chosen by the host only, among those known, and shown in the list", async () => {
     const { room, a, b, start } = await table();
     assert.strictEqual(room.state.variant, "classic");

@@ -544,6 +544,8 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
       this.state.variant = message.variant;
     }
 
+    if (message?.hints === "oui" || message?.hints === "non") this.state.hints = message.hints;
+
     if (message?.turnDurationMs === undefined) return;
     const requested = Math.trunc(Number(message.turnDurationMs));
     if (

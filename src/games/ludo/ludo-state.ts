@@ -357,6 +357,8 @@ export const LudoStateSchema = schema({
   winnerUserId: t.string().default(""),
   /** Key of LUDO_VARIANTS, chosen by the host. */
   variant: t.string().default("classic"),
+  /** « non »: the host wants no help on the screens. They never help for points. */
+  hints: t.string().default("oui"),
 });
 
 export type LudoState = SchemaType<typeof LudoStateSchema>;
