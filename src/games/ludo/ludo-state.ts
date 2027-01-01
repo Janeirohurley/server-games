@@ -128,6 +128,29 @@ export const MIN_PLAYER_COUNT = 2;
 export const MAX_PLAYER_COUNT = LUDO_PALETTE.length;
 
 /**
+ * The rules of a table. « classic » is the Ludo everybody knows; the others are
+ * played the way of one commune. Mirrored by the platform
+ * (`games/ludo/data/track.ts`).
+ */
+export interface LudoRules {
+  /** Nobody is taken on a start or a star. */
+  readonly shelters: boolean;
+  /** Two pawns of one player on a cell: nobody else passes. */
+  readonly blocks: boolean;
+  /** A taken pawn is kept by its taker until its owner rolls a 6. */
+  readonly jail: boolean;
+}
+
+export const LUDO_VARIANTS = {
+  classic: { shelters: true, blocks: false, jail: false },
+  kinyinya: { shelters: false, blocks: true, jail: true },
+} as const satisfies Record<string, LudoRules>;
+export type LudoVariant = keyof typeof LUDO_VARIANTS;
+
+export const isLudoVariant = (value: unknown): value is LudoVariant =>
+  typeof value === "string" && Object.hasOwn(LUDO_VARIANTS, value);
+
+/**
  * The geometry of ONE table: which colors play, where each one enters
  * the ring, and which cells are safe.
  *
@@ -140,6 +163,7 @@ export const MAX_PLAYER_COUNT = LUDO_PALETTE.length;
  * receives in the lobby snapshot.
  */
 export interface LudoTrack {
+  readonly rules: LudoRules;
   readonly playerCount: number;
   /** Which board this table plays on: the cross, or a star of six or eight arms. */
   readonly shape: "classic" | "hex";
@@ -155,7 +179,8 @@ export interface LudoTrack {
   /**
    * Every start and star cell of the BOARD, occupied arms or not. On a
    * two-player classic table this is still the eight classic cells: the four
-   * arms are printed on the board whatever the roster.
+   * arms are printed on the board whatever the roster. Empty when the rules
+   * have no shelter.
    */
   readonly safeCells: ReadonlySet<number>;
   /** Ring cell a color's piece sits on for a given path index. */
@@ -172,7 +197,11 @@ export interface LudoTrack {
  * passes 9 or 0 has a bug, and silently giving it an 8-player board would
  * hide that bug behind a table that looks almost right.
  */
-export function createTrack(playerCount: number): LudoTrack {
+export function createTrack(
+  playerCount: number,
+  variant: LudoVariant = "classic",
+): LudoTrack {
+  const rules = LUDO_VARIANTS[variant];
   if (
     !Number.isInteger(playerCount) ||
     playerCount < MIN_PLAYER_COUNT ||
@@ -226,7 +255,10 @@ export function createTrack(playerCount: number): LudoTrack {
     }
   }
 
+  if (!rules.shelters) safeCells.clear();
+
   return {
+    rules,
     playerCount,
     shape: hex ? "hex" : "classic",
     ringLength,
@@ -257,6 +289,8 @@ export const LudoPieceSchema = schema({
   index: t.uint8().default(0),
   /** -1 = base, then the path index; the last value (57 classic, 83 hex) = finished. */
   position: t.int8().default(-1),
+  /** Colour of who keeps it, while `position` is -1; "" when nobody does. */
+  jailedBy: t.string().default(""),
 });
 export type LudoPiece = SchemaType<typeof LudoPieceSchema>;
 
@@ -321,6 +355,8 @@ export const LudoStateSchema = schema({
   diceValue: t.uint8().default(0),
   /** Set once a player has all four pieces home. */
   winnerUserId: t.string().default(""),
+  /** Key of LUDO_VARIANTS, chosen by the host. */
+  variant: t.string().default("classic"),
 });
 
 export type LudoState = SchemaType<typeof LudoStateSchema>;

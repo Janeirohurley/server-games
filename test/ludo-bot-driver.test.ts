@@ -84,7 +84,13 @@ class FakeHost implements LudoBotHost {
   move(s: BotSeat, pieceIndex: number) {
     this.moveCalls.push([s.userId, pieceIndex]);
   }
-  schedule(_delay: number, fn: () => void): BotTimer {
+  showing = 0;
+  delays: number[] = [];
+  showingMs() {
+    return this.showing;
+  }
+  schedule(delay: number, fn: () => void): BotTimer {
+    this.delays.push(delay);
     const entry = { fn, cleared: false };
     this.pending.push(entry);
     return { clear: () => { entry.cleared = true; } };
@@ -110,6 +116,13 @@ describe("LudoBotDriver", () => {
     assert.strictEqual(host.scheduledCount(), 0);
   });
 
+  it("waits for the screens, then takes its time", () => {
+    const host = new FakeHost();
+    host.showing = 1_900;
+    new LudoBotDriver(host).onTurnChanged();
+    assert.ok(host.delays[0] >= 1_900 + 900, String(host.delays[0]));
+  });
+
   it("does nothing outside a live match", () => {
     const host = new FakeHost();
     host.phase = "waiting";
@@ -124,6 +137,19 @@ describe("LudoBotDriver", () => {
     assert.strictEqual(host.scheduledCount(), 1);
     host.tick();
     assert.deepStrictEqual(host.rollCalls, ["bot"]);
+  });
+
+  it("rolls again after a 6 that left nothing to choose", () => {
+    const host = new FakeHost();
+    const driver = new LudoBotDriver(host);
+    // The room rolls a 6, settles it by itself and comes back to no die.
+    host.roll = (s) => {
+      host.rollCalls.push(s.userId);
+      driver.onTurnChanged();
+    };
+    driver.onTurnChanged();
+    host.tick();
+    assert.strictEqual(host.scheduledCount(), 1);
   });
 
   it("moves for the bot once a die is present", () => {

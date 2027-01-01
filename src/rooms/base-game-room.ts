@@ -101,6 +101,8 @@ export type DepartureKind =
 export interface LobbySettingsInput {
   targetPlayers?: number;
   turnDurationMs?: number;
+  /** The rules the game is played with, for the games that have several. */
+  variant?: string;
 }
 
 /**
@@ -2468,6 +2470,7 @@ export abstract class BaseGameRoom<
       startedAt: this.state.startedAt,
       away: { ...this.away },
       targetPlayers: this.state.targetPlayers,
+      variant: (this.state as { variant?: string }).variant ?? "",
       players: this.state.players.size,
       maxPlayers: this.state.maxPlayers,
       spectators: this.state.spectators.size,
@@ -2625,12 +2628,16 @@ export abstract class BaseGameRoom<
 
     const state = this.state as TState & {
       turnDurationMs?: number;
+      variant?: string;
     };
     state.targetPlayers = boundedUint8(source.targetPlayers, state.targetPlayers);
     state.phase = readString(source.phase, LIFECYCLE.WAITING);
     state.startedAt = readNumber(source.startedAt, 0);
     state.hostUserId = readString(source.hostUserId, "");
     state.hostOff = talkList(readString(source.hostOff, "").split(",")).join();
+    if (state.variant !== undefined) {
+      state.variant = readString(source.variant, state.variant);
+    }
     if (typeof source.turnDurationMs === "number") {
       state.turnDurationMs = Math.max(0, Math.trunc(source.turnDurationMs));
     }

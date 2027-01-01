@@ -1,7 +1,7 @@
 import { matchMaker } from "colyseus";
 
 import { paidMatchesOpen } from "../paid/check.js";
-import { closedGames, isClosed } from "../site-rules.js";
+import { closedGames, closedVariants, isClosed } from "../site-rules.js";
 import { LIFECYCLE } from "./schema/lobby-state.js";
 
 /** One count for everybody asking within two seconds. */
@@ -42,6 +42,7 @@ function publicRoom({ roomId, metadata: m = {} }: Listed) {
       hostAvatar: String(m.hostAvatar ?? ""),
       hostCountry: String(m.hostCountry ?? ""),
       targetPlayers: Number(m.targetPlayers ?? 0),
+      variant: String(m.variant ?? ""),
       players: Number(m.players ?? 0),
       maxPlayers: Number(m.maxPlayers ?? 0),
       spectators: Number(m.spectators ?? 0),
@@ -64,6 +65,7 @@ export async function publicRooms(gameId?: string) {
     now: Date.now(),
     /** Hidden by the site: no page offers them. */
     closedGames: closedGames(),
+    closedVariants: closedVariants(),
     rooms: rooms
       .filter(
         ({ metadata: m }) =>
@@ -71,6 +73,7 @@ export async function publicRooms(gameId?: string) {
           (gameId === undefined || m.gameId === gameId) &&
           m.phase !== LIFECYCLE.CLOSED &&
           !isClosed(`game:${m.gameId}`) &&
+          !isClosed(`variant:${m.gameId}:${m.variant}`) &&
           // Its creator has not paid yet.
           !m.opening &&
           // Nobody real is left to accept a player.

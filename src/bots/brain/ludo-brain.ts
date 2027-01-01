@@ -44,6 +44,8 @@ const WEIGHTS = {
   captureBase: 550,
   capturePerStep: 6,
   release: 260,
+  /** Out of a jail, still to bring out with another 6. */
+  recover: 200,
   safe: 90,
   enterHome: 70,
   advancePerStep: 12,
@@ -217,6 +219,10 @@ function baseScore(
     score += WEIGHTS.release * strategy.aggression;
     reasons.push("sort de la base");
   }
+  if (move.recovers) {
+    score += WEIGHTS.recover;
+    reasons.push("sort du cachot");
+  }
   if (move.safe && !move.releaseFromBase) {
     score += WEIGHTS.safe * strategy.caution;
     reasons.push("arrive sur une case sûre");
@@ -343,6 +349,7 @@ function chooseEasy(
     (move) =>
       move.finishes ||
       move.releaseFromBase ||
+      move.recovers ||
       move.safe ||
       capturesAt(context.track, context.color, move.toPosition, context.opponents)
         .length > 0,

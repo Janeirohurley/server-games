@@ -1,5 +1,6 @@
 /**
- * What the administrators closed on the site: a game (`game:ludo`), or the
+ * What the administrators closed on the site: a game (`game:ludo`), one way of
+ * playing it (`variant:ludo:classic`), or the
  * chat, the sound or the picture, everywhere (`chat`) or in one game
  * (`chat:ludo`). The site sends the whole list with each check (paid/check.ts);
  * while it does not answer, the last list stays.
@@ -14,6 +15,8 @@ export const isClosed = (rule: string) => closed.has(rule);
 
 export const closedGames = () =>
   [...closed].flatMap((rule) => (rule.startsWith("game:") ? [rule.slice(5)] : []));
+
+export const closedVariants = () => [...closed].filter((rule) => rule.startsWith("variant:"));
 
 export function setClosedRules(rules: string[]) {
   closed = new Set(rules);

@@ -23,6 +23,8 @@ import {
 export interface RulePiece {
   index: number;
   position: number;
+  /** Colour of who keeps it in jail; absent or "" when nobody does. */
+  jailedBy?: string;
 }
 
 /** A seated player's pieces, for capture resolution. */
@@ -48,6 +50,8 @@ export interface ResolvedMove {
   safe: boolean;
   /** True when the destination enters the private home column. */
   entersHome: boolean;
+  /** True when a 6 takes the piece out of a jail, back to its base. */
+  recovers?: boolean;
 }
 
 /**
@@ -75,18 +79,74 @@ export function destinationOf(
   return target;
 }
 
-/** All legal moves for a player given their color, pieces and dice roll. */
+/** Two pawns of one other player on a cell between here and there, arrival included. */
+function isBlocked(
+  track: LudoTrack,
+  color: LudoColor,
+  from: number,
+  to: number,
+  others: readonly SeatedPlayer[],
+): boolean {
+  const last = Math.min(to, track.homeColumnStart - 1);
+  for (let step = from + 1; step <= last; step += 1) {
+    const cell = track.ringIndexOf(color, step);
+    for (const other of others) {
+      if (other.color === color) continue;
+      const there = other.pieces.filter(
+        ({ position }) =>
+          position >= 0 &&
+          position < track.homeColumnStart &&
+          track.ringIndexOf(other.color, position) === cell,
+      );
+      if (there.length > 1) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * All legal moves for a player given their color, pieces and dice roll.
+ * `others` are the seated players: they can block the way.
+ */
 export function legalMoves(
   track: LudoTrack,
   color: LudoColor,
   pieces: readonly RulePiece[],
   dice: number,
+  others: readonly SeatedPlayer[] = [],
 ): ResolvedMove[] {
   const moves: ResolvedMove[] = [];
+  const jailers = new Set<string>();
   for (const piece of pieces) {
     if (piece.position === track.finishedPosition) continue;
+    if (piece.jailedBy) {
+      // The pawns of one jail are all the same: only one is offered.
+      if (dice !== 6 || jailers.has(piece.jailedBy)) continue;
+      jailers.add(piece.jailedBy);
+      moves.push({
+        pieceIndex: piece.index,
+        fromPosition: -1,
+        toPosition: -1,
+        destinationRing: -1,
+        captures: [],
+        finishes: false,
+        releaseFromBase: false,
+        safe: false,
+        entersHome: false,
+        recovers: true,
+      });
+      continue;
+    }
     const destination = destinationOf(piece, dice, track.finishedPosition);
     if (destination === null) continue;
+    // Coming out of the base, the owner takes everyone on the entry instead.
+    if (
+      track.rules.blocks &&
+      piece.position >= 0 &&
+      isBlocked(track, color, piece.position, destination, others)
+    ) {
+      continue;
+    }
     const destinationRing =
       destination < track.homeColumnStart
         ? track.ringIndexOf(color, destination)

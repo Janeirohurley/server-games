@@ -30,9 +30,14 @@ import {
   type BrainConfig,
 } from "./types.js";
 
-/** Presentation-only delays: the time a human needs to see the action. */
-export const BOT_ROLL_DELAY_MS = 700;
-export const BOT_MOVE_DELAY_MS = 600;
+/**
+ * The time a person takes to roll, then to choose: never twice the same. It
+ * starts once the screens have shown what came before (see `showingMs`).
+ */
+const ROLL_DELAY_MS = [900, 1_700] as const;
+const MOVE_DELAY_MS = [900, 1_900] as const;
+const between = ([from, to]: readonly [number, number]) =>
+  from + Math.random() * (to - from);
 
 /** Minimal seat shape the driver needs (a LudoPlayer satisfies it). */
 export interface BotSeat {
@@ -74,6 +79,8 @@ export interface LudoBotHost {
   roll(player: BotSeat): void;
   /** Apply a chosen move for `player`. */
   move(player: BotSeat, pieceIndex: number): void;
+  /** How long the screens still show the last roll or move. */
+  showingMs(): number;
   /** Schedule `fn` after `delayMs`; the handle lets it be cancelled. */
   schedule(delayMs: number, fn: () => void): BotTimer;
 }
@@ -134,9 +141,11 @@ export class LudoBotDriver {
     this.cancel();
     this.scheduledKey = key;
     this.timer = this.host.schedule(
-      dice === 0 ? BOT_ROLL_DELAY_MS : BOT_MOVE_DELAY_MS,
+      this.host.showingMs() + between(dice === 0 ? ROLL_DELAY_MS : MOVE_DELAY_MS),
       () => {
         this.timer = undefined;
+        // Acting may lead back to the same point: a 6 that plays by itself.
+        this.scheduledKey = "";
         this.act();
       },
     );

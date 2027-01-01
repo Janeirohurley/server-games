@@ -9,6 +9,8 @@ import {
 import { getGameDefinition } from "../registry.js";
 import {
   createTrack,
+  isLudoVariant,
+  LUDO_VARIANTS,
   LudoPieceSchema,
   LudoPlayerSchema,
   LudoStateSchema,
@@ -18,16 +20,17 @@ import {
   type LudoPlayer,
   type LudoState,
   type LudoTrack,
+  type LudoVariant,
 } from "./ludo-state.js";
 import {
   carryLobbyPlayer,
   LIFECYCLE,
   type LobbyPlayerLike,
 } from "../../rooms/schema/lobby-state.js";
+import { isClosed } from "../../site-rules.js";
 import { LudoBotDriver } from "../../bots/brain/ludo-bot-driver.js";
 import type { BrainConfig } from "../../bots/brain/types.js";
 import {
-  destinationOf,
   grantsExtraTurn,
   hasWon,
   legalMoves,
@@ -36,10 +39,17 @@ import {
   type SeatedPlayer,
 } from "./ludo-rules.js";
 
-/** Pause before a forced move plays itself, so the dice can land first. */
-const AUTO_MOVE_DELAY_MS = 900;
+/** What the screens show, as in `use-ludo-show.ts` and `use-ludo-effects.ts` of the site. */
+const ROLL_MS = 600;
+const NOTHING_MS = 1_300;
+const STEP_MS = 170;
+const FLIGHT_MS = 620;
+/** Pause before a forced move plays itself: the die lands, then it is read. */
+const AUTO_MOVE_DELAY_MS = ROLL_MS + 900;
 /** Rolls allowed within one extended turn before it is force-passed. */
 const MAX_EXTRA_ROLLS = 12;
+
+const isOpen = (variant: string) => !isClosed(`variant:ludo:${variant}`);
 
 const LUDO_DEFINITION = getGameDefinition("ludo");
 
@@ -65,7 +75,11 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
   private readonly vacant = new Map<number, LudoPlayer>();
 
   private turnTimeout?: Delayed;
+  /** The only move of a roll, about to play itself. */
+  private forcedMove?: Delayed;
   private extraRolls = 0;
+  /** When the screens have shown the last roll or move: the robots wait for it. */
+  private shownAt = 0;
 
   /**
    * Board geometry for THIS table, built once from the size the creator
@@ -98,12 +112,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     legalMovesFor: (seat) => {
       const player = this.state.players.get(seat.userId);
       if (!player) return [];
-      return legalMoves(
-        this.track,
-        player.color as LudoColor,
-        snapshotPieces(player),
-        this.state.diceValue,
-      );
+      return this.movesOf(player);
     },
     roll: (seat) => {
       const player = this.state.players.get(seat.userId);
@@ -113,12 +122,16 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
       const player = this.state.players.get(seat.userId);
       if (player) this.applyMove(player, pieceIndex);
     },
+    showingMs: () => Math.max(0, this.shownAt - this.clock.currentTime),
     schedule: (delayMs, fn) => this.clock.setTimeout(fn, delayMs),
   });
 
   private get track(): LudoTrack {
     if (!this.trackCache) {
-      this.trackCache = createTrack(this.state.targetPlayers);
+      this.trackCache = createTrack(
+        this.state.targetPlayers,
+        this.state.variant as LudoVariant,
+      );
     }
     return this.trackCache;
   }
@@ -135,6 +148,12 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
       movePiece: (client: Client, message: { pieceIndex?: number }) =>
         this.handleMovePiece(client, message),
     });
+  }
+
+  public override onCreate(options?: Parameters<BaseGameRoom<LudoState>["onCreate"]>[0]) {
+    // The first rules the administrators left open; a restored table keeps its own.
+    this.state.variant = Object.keys(LUDO_VARIANTS).find(isOpen) ?? "classic";
+    super.onCreate(options);
   }
 
   /** Lobby player record factory — the Ludo player carries color + pieces. */
@@ -175,7 +194,6 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     this.extraRolls = 0;
 
     this.refreshDeadline();
-    this.armTurnTimeout();
   }
 
   /**
@@ -209,12 +227,9 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     this.state.diceValue = value;
     this.refreshDeadline();
 
-    const moves = legalMoves(
-      this.track,
-      player.color as LudoColor,
-      snapshotPieces(player),
-      value,
-    );
+    const moves = this.movesOf(player);
+    this.shownAt =
+      this.clock.currentTime + ROLL_MS + (moves.length === 0 ? NOTHING_MS : 0);
 
     /*
      * Announce the roll as an EVENT, not only as a state field.
@@ -245,16 +260,14 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     }
 
     /*
-     * A single forced move is not a decision, so play it for them. Not
-     * on a 6 though: a 6 also grants another roll, and the player may
-     * prefer to bring a piece out, so that stays their call.
+     * A single forced move is not a decision, so play it for them.
      *
      * Delayed so the dice animation has time to land before the piece
      * sets off — instant would look like the board moved on its own.
      */
-    if (moves.length === 1 && value !== 6) {
+    if (moves.length === 1) {
       const forced = moves[0].pieceIndex;
-      this.delay(AUTO_MOVE_DELAY_MS, () => {
+      this.forcedMove = this.delay(AUTO_MOVE_DELAY_MS, () => {
         // Skip if anything moved on in the meantime (the player got
         // there first, the turn timed out, the match ended).
         if (this.state.diceValue !== value) return;
@@ -304,12 +317,11 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     const piece = player.pieces[pieceIndex];
     if (!piece) return;
 
-    const destination = destinationOf(
-      { index: piece.index, position: piece.position },
-      dice,
-      this.track.finishedPosition,
-    );
-    if (destination === null) return; // illegal — ignored
+    const legal = this.movesOf(player).find((move) => move.pieceIndex === pieceIndex);
+    if (!legal) return; // illegal — ignored
+    // Played by hand first: it must not touch the next roll, which may be the same.
+    this.forcedMove?.clear();
+    const destination = legal.toPosition;
 
     const allPieces = this.seatedPlayers();
     const captures = resolveCaptures(
@@ -319,13 +331,19 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
       allPieces,
     );
 
+    const steps = legal.fromPosition < 0 ? 1 : dice;
+    const flies = captures.length > 0 || piece.jailedBy !== "";
+    this.shownAt =
+      this.clock.currentTime + (steps + 1) * STEP_MS + (flies ? FLIGHT_MS : 0);
+
     // Move the piece.
     piece.position = destination;
+    piece.jailedBy = "";
     if (destination === this.track.finishedPosition) {
       player.finished = player.finished + 1;
     }
 
-    // Send captured opponents back to base (never from safe cells).
+    // Send captured opponents back to base, or to jail (never from safe cells).
     if (captures.length > 0) {
       const destinationRing = this.track.ringIndexOf(color, destination);
       for (const other of this.state.players.values()) {
@@ -338,6 +356,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
             this.track.ringIndexOf(otherColor, opponentPiece.position) === destinationRing
           ) {
             opponentPiece.position = -1;
+            if (this.track.rules.jail) opponentPiece.jailedBy = color;
             this.broadcast("pieceCaptured", {
               userId: other.userId,
               pieceIndex: opponentPiece.index,
@@ -405,7 +424,10 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
       ) {
         this.endTurn(leaver);
       }
-      if (code === CloseCode.CONSENTED) this.vacant.set(leaver.seat, leaver);
+      if (code === CloseCode.CONSENTED) {
+        this.vacant.set(leaver.seat, leaver);
+        this.openJail(leaver.color);
+      }
     }
     super.onLeave(client, code);
   }
@@ -420,13 +442,24 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     const color = left.color as LudoColor;
     player.color = color;
     player.finished = left.finished;
-    for (const { index, position } of left.pieces) {
+    for (const { index, position, jailedBy } of left.pieces) {
       const piece = new LudoPieceSchema();
       piece.index = index;
       // An opponent moved onto that cell meanwhile: back to the base, as two
       // colours never share one.
       piece.position = this.isTakenByOther(color, position) ? -1 : position;
+      piece.jailedBy = jailedBy;
       player.pieces.push(piece);
+    }
+  }
+
+  /** Who leaves for good lets their prisoners go back to their base. */
+  private openJail(color: string) {
+    const pieces = [...this.state.players.values(), ...this.vacant.values()].flatMap(
+      (player) => [...player.pieces],
+    );
+    for (const piece of pieces) {
+      if (piece.jailedBy === color) piece.jailedBy = "";
     }
   }
 
@@ -494,14 +527,23 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
   }
 
   /**
-   * Host-editable settings: the per-turn budget. Only ever picked from
-   * TURN_DURATION_OPTIONS (or 0 for unlimited) — a client cannot smuggle
-   * in an arbitrary value. The base room already validated host rights,
+   * Host-editable settings: the rules and the per-turn budget. Only ever
+   * picked from LUDO_VARIANTS and TURN_DURATION_OPTIONS (or 0 for unlimited)
+   * — a client cannot smuggle in an arbitrary value. The base room already validated host rights,
    * the match-not-running gate and `targetPlayers`.
    */
   protected override onLobbySettingsApplied(
     message: LobbySettingsInput | undefined,
   ) {
+    // A paid seat was paid for under the rules announced: they no longer change
+    // once somebody else sits or asks to.
+    const announced =
+      this.state.stake.amount > 0 &&
+      this.state.players.size + this.state.pendingPlayerRequests.size > 1;
+    if (isLudoVariant(message?.variant) && isOpen(message.variant) && !announced) {
+      this.state.variant = message.variant;
+    }
+
     if (message?.turnDurationMs === undefined) return;
     const requested = Math.trunc(Number(message.turnDurationMs));
     if (
@@ -573,7 +615,6 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     this.state.diceValue = 0;
     this.state.currentTurn = next?.userId ?? "";
     this.refreshDeadline();
-    this.armTurnTimeout();
     this.syncBots();
   }
 
@@ -592,6 +633,8 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
   private refreshDeadline() {
     const budget = this.state.turnDurationMs;
     this.state.turnDeadline = budget > 0 ? this.clock.currentTime + budget : 0;
+    // The turn ends when the screens say so: each roll gives the time back.
+    this.armTurnTimeout();
   }
 
   /**
@@ -606,8 +649,19 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     }
   }
 
+  /** What `player` may do with the die on the table. */
+  private movesOf(player: LudoPlayer) {
+    return legalMoves(
+      this.track,
+      player.color as LudoColor,
+      snapshotPieces(player),
+      this.state.diceValue,
+      this.seatedPlayers(),
+    );
+  }
+
   /**
-   * Every seated player's pieces, for capture resolution.
+   * Every seated player's pieces, for blocks and capture resolution.
    *
    * A list rather than a record keyed by color: the set of colors in
    * play depends on the table size, so a fixed record would have to be
@@ -628,6 +682,7 @@ function snapshotPieces(player: LudoPlayer): RulePiece[] {
   return player.pieces.map((piece) => ({
     index: piece.index,
     position: piece.position,
+    jailedBy: piece.jailedBy,
   }));
 }
 
