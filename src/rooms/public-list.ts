@@ -1,6 +1,7 @@
 import { matchMaker } from "colyseus";
 
 import { paidMatchesOpen } from "../paid/check.js";
+import { closedGames, isClosed } from "../site-rules.js";
 import { LIFECYCLE } from "./schema/lobby-state.js";
 
 /** One count for everybody asking within two seconds. */
@@ -61,12 +62,15 @@ export async function publicRooms(gameId?: string) {
   return {
     /** The elapsed times start from here, not from the clock of a phone. */
     now: Date.now(),
+    /** Hidden by the site: no page offers them. */
+    closedGames: closedGames(),
     rooms: rooms
       .filter(
         ({ metadata: m }) =>
           m?.gameId !== undefined &&
           (gameId === undefined || m.gameId === gameId) &&
           m.phase !== LIFECYCLE.CLOSED &&
+          !isClosed(`game:${m.gameId}`) &&
           // Its creator has not paid yet.
           !m.opening &&
           // Nobody real is left to accept a player.

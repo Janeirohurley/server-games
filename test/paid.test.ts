@@ -186,6 +186,60 @@ describe("paid matches", () => {
     await watcher.leave(true);
   });
 
+  for (const game of ["ludo", "chess", "checkers", "rally", "tetris", "ikibuguzo"]) {
+    for (const lost of [false, true]) {
+      it(`${game}: a player excluded by the site, ${lost ? "connection lost" : "at the table"}, leaves and cannot return`, async () => {
+        const out = `out-${game}-${lost}`;
+        const { room, clients } = await table(game, ["a", out]);
+        if (game === "ikibuguzo") clients[1].send("acceptRules", { rules: (room.state as any).rules });
+        await start(clients);
+        assert.strictEqual(room.state.phase, "playing");
+        clients[1].reconnection.enabled = false;
+        if (lost) drop(clients[1]);
+        await tick();
+        const post = (secret: string) =>
+          colyseus.http.post("/api/admin/remove-player", {
+            body: { userId: out },
+            headers: { "x-realtime-token-secret": secret },
+          });
+        await assert.rejects(post("wrong") as Promise<unknown>);
+        assert.ok(room.state.players.has(out));
+        await post(process.env.REALTIME_TOKEN_SECRET!);
+        await tick();
+        assert.strictEqual(room.state.phase, "finished");
+        assert.deepStrictEqual(result(), { a: ["win", 1], [out]: ["loss", undefined] });
+        await assert.rejects(colyseus.connectTo(room, { token: await mintToken(out) }));
+        // Once is enough, and nobody else is touched.
+        await post(process.env.REALTIME_TOKEN_SECRET!);
+        await tick(1_100);
+        assert.strictEqual(told.filter(({ participants }) => participants).length, 1);
+        assert.ok(room.state.players.get("a")!.connected);
+      });
+    }
+  }
+
+  it("a removed player waiting for the start is told, gets the seat back, and may return once forgiven", async () => {
+    const { room, clients } = await table("ludo", ["a", "waiting", "b"]);
+    const post = (body: object) =>
+      colyseus.http.post("/api/admin/remove-player", {
+        body,
+        headers: { "x-realtime-token-secret": process.env.REALTIME_TOKEN_SECRET! },
+      });
+    let closed = 0;
+    clients[1].onMessage("accountClosed", () => closed++);
+    await post({ userId: "waiting" });
+    await tick();
+    assert.strictEqual(closed, 1);
+    assert.ok(!room.state.players.has("waiting"));
+    assert.strictEqual(actions().filter((action) => action === "leave").length, 1);
+    assert.strictEqual(room.state.stake.pot, 200);
+
+    const watch = async () => colyseus.connectTo(room, { token: await mintToken("waiting"), mode: "watch" });
+    await assert.rejects(watch());
+    await post({ userId: "waiting", back: true });
+    await (await watch()).leave(true);
+  });
+
   for (const game of ["ludo", "chess", "checkers", "rally", "tetris"]) {
     it(`${game}: a lost connection keeps the seat, then counts as leaving`, async () => {
       const { room, clients } = await table(game, ["a", "b"]);

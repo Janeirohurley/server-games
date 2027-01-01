@@ -30,6 +30,7 @@ export interface PersistedRoomSnapshot {
     reconnectionGrace?: number;
     openedAt?: number;
     countries?: Record<string, string>;
+    adminOff?: string[];
   };
   state: Record<string, unknown>;
   savedAt: number;

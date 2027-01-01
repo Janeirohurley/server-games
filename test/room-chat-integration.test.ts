@@ -76,6 +76,24 @@ describe("room chat over Colyseus", () => {
     assert.strictEqual(toAlice[0].createdAt, toBob[0].createdAt);
   });
 
+  it("tells who is typing to the others, never to the person who types", async () => {
+    const { alice, bob } = await seatCheckers();
+    type Typing = { users: { userId: string }[] };
+    const toAlice = collect<Typing>(alice, "chatTyping");
+    const toBob = collect<Typing>(bob, "chatTyping");
+    const seen = (list: Typing[]) => list.at(-1)?.users.map(({ userId }) => userId);
+
+    alice.send("chatTyping", { isTyping: true });
+    await tick();
+    assert.deepStrictEqual(seen(toAlice), []);
+    assert.deepStrictEqual(seen(toBob), ["user-a"]);
+
+    bob.send("chatTyping", { isTyping: true });
+    await tick();
+    assert.deepStrictEqual(seen(toAlice), ["user-b"]);
+    assert.deepStrictEqual(seen(toBob), ["user-a"]);
+  });
+
   it("uses the room identity and ignores forged metadata", async () => {
     const { bob, alice } = await seatCheckers();
     const toBob = collect<RoomChatMessage>(bob, "chatMessage");
