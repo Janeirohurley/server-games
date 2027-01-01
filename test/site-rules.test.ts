@@ -47,6 +47,11 @@ describe("what the site and the host close", () => {
     const { data } = await colyseus.http.get("/api/rooms");
     assert.deepStrictEqual([data.rooms, data.closedGames], [[], ["checkers"]]);
     await assert.rejects(colyseus.createRoom("checkers", {}));
+    // What a browser reads: the reason, not a bare error 500.
+    const refusal = (game: string, options: object) =>
+      colyseus.sdk.create(game, options).then((): unknown[] => [], ({ code, message }) => [code, message]);
+    assert.deepStrictEqual(await refusal("checkers", {}), [414, "Game is not available"]);
+    assert.deepStrictEqual(await refusal("chess", { entry: { amount: -1 } }), [420, "price"]);
     await colyseus.createRoom("chess", {});
     host.send("startGame");
     room.startCountdownMs = 0;

@@ -46,6 +46,11 @@ import {
  * blip does not eject someone from the match.
  */
 const RECONNECTION_GRACE_SECONDS = 30;
+/**
+ * Refused before the table exists. This code travels as an HTTP status, which
+ * stops at 599: 4014 or 4020 would become a bare error 500, without a reason.
+ */
+const REFUSED = { closed: 414, paid: 420 };
 /** Full-screen "Prêts ?" pause before every match: nobody starts cold. */
 const START_COUNTDOWN_SECONDS = 3;
 const JOIN_REQUEST_TTL_MS = 10 * 60 * 1_000;
@@ -243,7 +248,7 @@ export abstract class BaseGameRoom<
     // is restoring itself is believed, never one that came from a player.
     const restored = roomSnapshotStore.restoring(options.restoreState);
     if (!restored && isClosed(`game:${def.id}`)) {
-      throw new ServerError(4_014, "Game is not available");
+      throw new ServerError(REFUSED.closed, "Game is not available");
     }
 
     /*
@@ -957,8 +962,8 @@ export abstract class BaseGameRoom<
   /** Checked by the site when the creator arrives; no computer plays here. */
   private preparePaidTable(value: unknown, bots: number) {
     const entry = readPaidEntry(value);
-    if (!entry) throw new ServerError(4_020, "price");
-    if (bots > 0) throw new ServerError(4_020, "bots");
+    if (!entry) throw new ServerError(REFUSED.paid, "price");
+    if (bots > 0) throw new ServerError(REFUSED.paid, "bots");
     this.paid = new PaidTable(this.roomId, this.game.id, entry, () =>
       this.closeTable(this.started ? "outage" : "closed"),
     );
