@@ -228,6 +228,17 @@ function outcomeAfter(
  * `legalMoves`, otherwise an illegal move would be applied verbatim.
  */
 export function applyMove(state: GameState, move: Move): GameState {
+  const next = advance(state, move);
+  return next === state
+    ? state
+    : { ...next, outcome: outcomeAfter(next.board, next.turn, next.idlePlies) };
+}
+
+/**
+ * The same, without asking whether the game is over: the computer finds out
+ * by itself, and looks at thousands of positions.
+ */
+export function advance(state: GameState, move: Move): GameState {
   const board: Square[] = [...state.board];
   const piece = board[move.from];
   if (!piece) return state;
@@ -239,13 +250,12 @@ export function applyMove(state: GameState, move: Move): GameState {
 
   const reset = move.captures.length > 0 || move.promotes;
   const idlePlies = reset ? 0 : state.idlePlies + 1;
-  const turn = opponentOf(state.turn);
 
   return {
     board,
-    turn,
+    turn: opponentOf(state.turn),
     idlePlies,
-    outcome: outcomeAfter(board, turn, idlePlies),
+    outcome: { kind: "playing" },
   };
 }
 

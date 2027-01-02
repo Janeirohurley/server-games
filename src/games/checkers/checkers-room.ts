@@ -18,15 +18,24 @@ import {
 } from "./checkers-state.js";
 import {
   applyMove,
+  chooseMove,
   createInitialState,
   findLegalMove,
+  levelOf,
   opponentOf,
   type Color,
   type GameState,
+  type Move,
 } from "./engine/index.js";
 
 /** How long a player has to move before losing on time. */
 const TURN_DURATION_MS = 60_000;
+
+/** A bot answers in the time a person takes, once the screens stand still. */
+const BOT_THINKS_MS = 900;
+const BOT_HESITATES_MS = 1_600;
+/** One slide on the screens (`use-checkers-pieces.ts`). */
+const HOP_MS = 280;
 
 const CHECKERS_DEFINITION = getGameDefinition("checkers");
 
@@ -60,6 +69,7 @@ export class CheckersRoom extends BaseGameRoom<CheckersState> {
 
   private turnTimeout?: Delayed;
   private turnCountdown?: Delayed;
+  private botTurn?: Delayed;
 
   constructor() {
     super();
@@ -123,6 +133,11 @@ export class CheckersRoom extends BaseGameRoom<CheckersState> {
     const move = findLegalMove(current, from, to, path);
     if (!move) return; // illegal — the authoritative state is untouched
 
+    this.play(player, current, move);
+  }
+
+  /** One legal move, of a person or of a bot. */
+  private play(player: CheckersPlayer, current: GameState, move: Move) {
     const next = applyMove(current, move);
     this.writeGameState(next);
 
@@ -136,7 +151,7 @@ export class CheckersRoom extends BaseGameRoom<CheckersState> {
     });
 
     if (next.outcome.kind === "playing") {
-      this.armTurnTimer();
+      this.armTurnTimer(move.path.length * HOP_MS);
       return;
     }
 
@@ -165,6 +180,7 @@ export class CheckersRoom extends BaseGameRoom<CheckersState> {
   public override async onDispose() {
     this.turnTimeout?.clear();
     this.turnCountdown?.clear();
+    this.botTurn?.clear();
     await super.onDispose();
   }
 
@@ -197,7 +213,35 @@ export class CheckersRoom extends BaseGameRoom<CheckersState> {
     return undefined;
   }
 
-  private armTurnTimer() {
+  /** A brain took over a seat on arrival: it may be its turn already. */
+  protected override onBrainAttached(): void {
+    this.armBot();
+  }
+
+  /** Let a bot play when the turn is its own. `showingMs`: the last move. */
+  private armBot(showingMs = 0) {
+    this.botTurn?.clear();
+    const userId = this.state.currentTurn;
+    if (!userId || !this.hasBrain(userId)) return;
+
+    this.botTurn = this.clock.setTimeout(
+      () => {
+        const player = this.state.players.get(userId) as
+          | CheckersPlayer
+          | undefined;
+        if (!player || this.state.phase !== "playing") return;
+        if (this.state.outcome !== "playing") return;
+        if (this.state.currentTurn !== userId) return;
+        const current = this.readGameState();
+        const move = chooseMove(current, levelOf(player.botDifficulty));
+        if (move) this.play(player, current, move);
+      },
+      showingMs + BOT_THINKS_MS + Math.random() * BOT_HESITATES_MS,
+    );
+  }
+
+  private armTurnTimer(showingMs = 0) {
+    this.armBot(showingMs);
     this.state.turnDeadline = this.clock.currentTime + TURN_DURATION_MS;
     this.state.turnSecondsLeft = TURN_DURATION_MS / 1_000;
 
@@ -235,6 +279,7 @@ export class CheckersRoom extends BaseGameRoom<CheckersState> {
   private endMatch(winner: Color | null, reason: CheckersEndReason) {
     this.turnTimeout?.clear();
     this.turnCountdown?.clear();
+    this.botTurn?.clear();
 
     this.state.outcome = winner ? "win" : "draw";
     this.state.outcomeReason = reason;

@@ -2,6 +2,12 @@ import assert from "assert";
 import { JWT } from "@colyseus/auth";
 
 import { getTestServer, type TestServer } from "./test-server.js";
+import type { CheckersRoom } from "../src/games/checkers/checkers-room.js";
+import {
+  decodeBoard,
+  legalMoves,
+  type Color,
+} from "../src/games/checkers/engine/index.js";
 import type { LudoRoom } from "../src/games/ludo/ludo-room.js";
 
 /*
@@ -232,6 +238,48 @@ describe("LudoRoom — bot play", () => {
         ids,
         ["user-a", BOT_USER_ID].sort(),
         "the bot is reported as a participant",
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it("checkers: a bot answers each move, by the rules", async () => {
+    const restore = installPlatformStub({
+      bots: [{ ...BOT_PAYLOAD, gameId: "checkers", difficulty: "hard" }],
+    });
+    try {
+      const room = (await colyseus.createRoom("checkers", {
+        targetPlayers: 2,
+        bots: 1,
+      })) as CheckersRoom;
+      room.startCountdownMs = 0;
+      assert.ok(await waitFor(() => room.state.players.size === 1));
+      const alice = await colyseus.connectTo(room, {
+        token: await mintToken("user-a", "Alice"),
+      });
+      const moves = collect<{ userId: string }>(alice, "moveApplied");
+      alice.send("startGame", {});
+      assert.ok(await waitFor(() => room.state.phase === "playing"));
+
+      // The bot arrived first: it has the white pieces, and opens.
+      for (let turn = 1; turn <= 2; turn++) {
+        assert.ok(
+          await waitFor(() => room.state.currentTurn === "user-a"),
+          "the bot played",
+        );
+        const [move] = legalMoves({
+          board: decodeBoard(room.state.board),
+          turn: room.state.turnColor as Color,
+          idlePlies: room.state.idlePlies,
+          outcome: { kind: "playing" },
+        });
+        alice.send("move", move);
+        assert.ok(await waitFor(() => moves.length === turn * 2));
+      }
+      assert.deepStrictEqual(
+        moves.map(({ userId }) => userId),
+        [BOT_USER_ID, "user-a", BOT_USER_ID, "user-a"],
       );
     } finally {
       restore();
