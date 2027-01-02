@@ -1,9 +1,8 @@
 import assert from "assert";
-import crypto from "node:crypto";
-import { syncBuiltinESMExports } from "node:module";
 
 import { JWT } from "@colyseus/auth";
 
+import type { PackedThrow } from "../src/games/ludo/dice-physics.js";
 import type { LudoRoom } from "../src/games/ludo/ludo-room.js";
 import { legalMoves, resolveCaptures } from "../src/games/ludo/ludo-rules.js";
 import { createTrack, type LudoColor } from "../src/games/ludo/ludo-state.js";
@@ -51,23 +50,19 @@ describe("Ludo of Kinyinya — rules", () => {
 
 describe("Ludo of Kinyinya — table", () => {
   let colyseus: TestServer;
-  const { randomInt } = crypto;
   /** The next rolls of the server. */
-  function rolls(...values: number[]) {
-    crypto.randomInt = (() => values.shift() ?? 1) as typeof randomInt;
-    syncBuiltinESMExports();
-  }
+  let next: number[] = [];
+  const rolls = (...values: number[]): void => void (next = values);
 
   before(async () => (colyseus = await getTestServer()));
   beforeEach(() => colyseus.cleanup());
-  afterEach(() => {
-    crypto.randomInt = randomInt;
-    syncBuiltinESMExports();
-  });
 
   async function table(variant?: string) {
     const room = (await colyseus.createRoom("ludo", { targetPlayers: 2 })) as LudoRoom;
     room.startCountdownMs = 0;
+    Object.assign(room, {
+      throwDie: (): PackedThrow => ({ value: next.shift() ?? 1, why: "flat", seconds: 0, knocks: [], poses: "" }),
+    });
     const a = await colyseus.connectTo(room, { token: await token("a") });
     const b = await colyseus.connectTo(room, { token: await token("b") });
     a.send("approveJoin", { userId: "b" });

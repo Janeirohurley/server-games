@@ -9,6 +9,7 @@
         "@colyseus/database": "^0.18.4",
         "@colyseus/schema": "^5.0.14",
         "@colyseus/tools": "^0.18.1",
+        "@dimforge/rapier3d-deterministic-compat": "0.21.0",
         "chess.js": "^1.4.0",
         "colyseus": "^0.18.2",
         "express": "^5.2.1",
@@ -71,6 +72,8 @@
     "@colyseus/uwebsockets-transport": ["@colyseus/uwebsockets-transport@0.18.3", "", { "dependencies": { "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.52.0" }, "peerDependencies": { "@colyseus/core": "^0.18.5", "uwebsockets-express": "^1.4.1 || ^2.0.1" }, "optionalPeers": ["uwebsockets-express"] }, "sha512-IIjlU4xIbm9hYeqsZMsS+EZvrDX6BYKtiy3sCQfPt6ukV9BE3e4jdgrZ1iPfxZkQRBvwW8dm7P2wQRclTgAOOQ=="],
 
     "@colyseus/ws-transport": ["@colyseus/ws-transport@0.18.2", "", { "dependencies": { "@types/ws": "^8.5.14", "ws": "^8.19.0" }, "peerDependencies": { "@colyseus/core": "^0.18.5", "express": "^4.16.0 || ^5.0.0" }, "optionalPeers": ["express"] }, "sha512-+qZRam8rmY1bJXQ/mAQPJzDb2JwCUHO9bduIBNvi08R1yH9TkFmzis0vcSatmfvkPWZZOgljNBvv+/3ENkxi+Q=="],
+
+    "@dimforge/rapier3d-deterministic-compat": ["@dimforge/rapier3d-deterministic-compat@0.21.0", "", {}, "sha512-n7JuU62Obljlgq+OeH2DHhTmRSjRzwuJPl54tS9pFIzVQyvXsO5CH+a5KkIRBtnFWDbg1Zicv9BulG0jfBAopA=="],
 
     "@esbuild/aix-ppc64": ["@esbuild/aix-ppc64@0.28.2", "", { "os": "aix", "cpu": "ppc64" }, "sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ=="],
 

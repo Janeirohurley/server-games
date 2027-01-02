@@ -1,5 +1,3 @@
-import { randomInt } from "node:crypto";
-
 import { Client, CloseCode, type Delayed } from "colyseus";
 
 import {
@@ -38,16 +36,25 @@ import {
   type RulePiece,
   type SeatedPlayer,
 } from "./ludo-rules.js";
+import { rollDice } from "./ludo-dice.js";
+import { pawnSpot } from "./pawn-spots.js";
+import type { PackedThrow } from "./dice-physics.js";
 
 /** What the screens show, as in `use-ludo-show.ts` and `use-ludo-effects.ts` of the site. */
-const ROLL_MS = 600;
 const NOTHING_MS = 1_300;
+const INVALID_MS = 1_500;
+/** The die goes back to its card. */
+const BACK_MS = 520;
 const STEP_MS = 170;
 const FLIGHT_MS = 620;
 /** Pause before a forced move plays itself: the die lands, then it is read. */
-const AUTO_MOVE_DELAY_MS = ROLL_MS + 900;
+const AUTO_MOVE_DELAY_MS = 900;
 /** Rolls allowed within one extended turn before it is force-passed. */
 const MAX_EXTRA_ROLLS = 12;
+/** Throws in a row that do not count, before the turn passes. */
+const MAX_INVALID = 5;
+/** The base of the first seat, in degrees, by the arms of the board: `BASES` of the site. */
+const FIRST_BASE: Record<number, number> = { 4: -135, 6: -60, 8: -67.5 };
 
 const isOpen = (variant: string) => !isClosed(`variant:ludo:${variant}`);
 
@@ -78,6 +85,11 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
   /** The only move of a roll, about to play itself. */
   private forcedMove?: Delayed;
   private extraRolls = 0;
+  private invalidRolls = 0;
+  /** The die still rolls until then: no other throw. */
+  private rollingUntil = 0;
+  /** The current player holds the button. */
+  private shaking = false;
   /** When the screens have shown the last roll or move: the robots wait for it. */
   private shownAt = 0;
 
@@ -116,7 +128,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     },
     roll: (seat) => {
       const player = this.state.players.get(seat.userId);
-      if (player) this.rollFor(player);
+      if (player) this.rollAsBot(player);
     },
     move: (seat, pieceIndex) => {
       const player = this.state.players.get(seat.userId);
@@ -144,7 +156,10 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     this.registerMessages({
       startGame: (client: Client) => this.handleStartGame(client),
       leave: (client: Client) => this.handleLeaveMessage(client),
-      rollDice: (client: Client) => this.handleRollDice(client),
+      rollDice: (client: Client, message: { power?: unknown }) =>
+        this.handleRollDice(client, message),
+      diceShakes: (client: Client, message: { on?: unknown }) =>
+        this.handleDiceShakes(client, message),
       movePiece: (client: Client, message: { pieceIndex?: number }) =>
         this.handleMovePiece(client, message),
     });
@@ -192,6 +207,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     this.state.diceValue = 0;
     this.state.winnerUserId = "";
     this.extraRolls = 0;
+    this.invalidRolls = 0;
 
     this.refreshDeadline();
   }
@@ -206,11 +222,72 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     return started;
   }
 
-  /** Player asks to roll the dice — the server decides the value. */
-  private handleRollDice(client: Client) {
+  /** Player throws the die with a strength — the server decides the value. */
+  private handleRollDice(client: Client, message: { power?: unknown }) {
     const player = this.currentPlayerBySession(client.sessionId);
     if (!player) return;
-    this.rollFor(player);
+    this.rollFor(player, message?.power);
+  }
+
+  /** The die shakes in the card of who holds the button, for everybody else. */
+  private handleDiceShakes(client: Client, message: { on?: unknown }) {
+    const player = this.currentPlayerBySession(client.sessionId);
+    const on = message?.on === true;
+    if (!player || on === this.shaking) return;
+    if (on && !this.canThrow(player)) return;
+    this.shaking = on;
+    this.broadcast("diceShakes", { userId: player.userId, on }, { except: client });
+  }
+
+  private stopShaking(userId: string) {
+    if (!this.shaking) return;
+    this.shaking = false;
+    this.broadcast("diceShakes", { userId, on: false });
+  }
+
+  /** Cut off while holding the button: the die does not go on shaking for the others. */
+  public override onDrop(client: Client) {
+    const player = this.currentPlayerBySession(client.sessionId);
+    if (player) this.stopShaking(player.userId);
+    super.onDrop(client);
+  }
+
+  private canThrow(player: LudoPlayer) {
+    return (
+      this.state.phase === LIFECYCLE.PLAYING &&
+      this.state.currentTurn === player.userId &&
+      this.state.diceValue === 0 &&
+      this.clock.currentTime >= this.rollingUntil
+    );
+  }
+
+  /** The throw itself: its number is read on the die once it has stopped. */
+  protected throwDie(player: LudoPlayer, power: unknown): PackedThrow {
+    const { playerCount, offsets } = this.track;
+    const arms = playerCount <= 4 ? 4 : playerCount <= 6 ? 6 : 8;
+    const armOf = (color: string) => (offsets.get(color as LudoColor) ?? 0) / 13;
+    const pawns = [...this.state.players.values()].flatMap(({ color, pieces }) =>
+      [...pieces]
+        .filter(({ jailedBy }) => !jailedBy)
+        .map(({ index, position }) => pawnSpot(arms, armOf(color), position, index))
+        .filter((spot) => spot !== null),
+    );
+    return rollDice(power, arms, FIRST_BASE[arms] + (360 / arms) * armOf(player.color), pawns);
+  }
+
+  /** A robot shakes the die or not, as it likes, and as long as it likes. */
+  private rollAsBot(player: LudoPlayer) {
+    if (this.shaking || !this.canThrow(player)) return;
+    if (Math.random() < 0.5) return this.rollFor(player, 0.2);
+    const heldMs = 400 + 1_400 * Math.random();
+    this.shaking = true;
+    this.broadcast("diceShakes", { userId: player.userId, on: true });
+    this.delay(heldMs, () => {
+      // The turn was lost meanwhile.
+      if (!this.shaking) return;
+      // As the button of the site: `powerAfter` in `dice-hold.ts`.
+      this.rollFor(player, 0.2 + 0.8 * Math.min(1, (heldMs - 200) / 1_300));
+    });
   }
 
   /**
@@ -219,17 +296,23 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
    * bot goes through exactly the same rules, broadcasts and turn handling
    * as a human.
    */
-  private rollFor(player: LudoPlayer) {
-    if (this.state.currentTurn !== player.userId) return;
-    if (this.state.diceValue !== 0) return; // dice already rolled
+  private rollFor(player: LudoPlayer, power: unknown) {
+    if (!this.canThrow(player)) return;
 
-    const value = randomInt(1, 7);
-    this.state.diceValue = value;
+    const thrown = this.throwDie(player, power);
+    const { value } = thrown;
+    const rollMs = thrown.seconds * 1_000;
+    this.shaking = false;
+    this.rollingUntil = this.clock.currentTime + rollMs;
+    this.invalidRolls = value === null ? this.invalidRolls + 1 : 0;
+    const passes = this.invalidRolls >= MAX_INVALID;
+    this.state.diceValue = value ?? 0;
     this.refreshDeadline();
 
-    const moves = this.movesOf(player);
+    const moves = value === null ? [] : this.movesOf(player);
     this.shownAt =
-      this.clock.currentTime + ROLL_MS + (moves.length === 0 ? NOTHING_MS : 0);
+      this.rollingUntil +
+      (value === null ? INVALID_MS + BACK_MS : moves.length === 0 ? NOTHING_MS + BACK_MS : 0);
 
     /*
      * Announce the roll as an EVENT, not only as a state field.
@@ -245,7 +328,16 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
       name: player.name,
       value,
       playable: moves.length,
+      passes,
+      throw: thrown,
     });
+
+    // Leaning on an edge: no number, the same player throws again.
+    if (value === null) {
+      if (passes) this.endTurn(player);
+      else this.syncBots();
+      return;
+    }
 
     if (moves.length === 0) {
       if (value === 6) {
@@ -267,7 +359,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
      */
     if (moves.length === 1) {
       const forced = moves[0].pieceIndex;
-      this.forcedMove = this.delay(AUTO_MOVE_DELAY_MS, () => {
+      this.forcedMove = this.delay(rollMs + AUTO_MOVE_DELAY_MS, () => {
         // Skip if anything moved on in the meantime (the player got
         // there first, the turn timed out, the match ended).
         if (this.state.diceValue !== value) return;
@@ -334,7 +426,7 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
     const steps = legal.fromPosition < 0 ? 1 : dice;
     const flies = captures.length > 0 || piece.jailedBy !== "";
     this.shownAt =
-      this.clock.currentTime + (steps + 1) * STEP_MS + (flies ? FLIGHT_MS : 0);
+      this.clock.currentTime + (steps + 1) * STEP_MS + (flies ? FLIGHT_MS : BACK_MS);
 
     // Move the piece.
     piece.position = destination;
@@ -614,6 +706,8 @@ export class LudoRoom extends BaseGameRoom<LudoState> {
       order[0];
 
     this.extraRolls = 0;
+    this.invalidRolls = 0;
+    this.stopShaking(player.userId);
     this.state.diceValue = 0;
     this.state.currentTurn = next?.userId ?? "";
     this.refreshDeadline();
